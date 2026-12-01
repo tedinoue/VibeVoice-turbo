@@ -1,0 +1,83 @@
+VibeVoice-turbo
+Copyright (c) 2026 Ted Inoue
+Licensed under the MIT License (see LICENSE). The parts adapted from Hugging Face transformers, listed in section 2 below, remain
+under the Apache License 2.0 (LICENSES/transformers-Apache-2.0.txt).
+
+This project adapts code from the third-party projects below. Each part was identified by reading this repository's code
+against the upstream source named here.
+
+------------------------------------------------------------------------------------------------------------------------
+1. VibeVoice (MIT License, Copyright (c) 2025 Microsoft)
+------------------------------------------------------------------------------------------------------------------------
+Source compared: https://github.com/vibevoice-community/VibeVoice at commit 952326ddb264062466a888cf32a5b2f4e803e16e
+(the community fork; Microsoft's original repository is https://github.com/microsoft/VibeVoice).
+Licence text: LICENSES/VibeVoice-MIT.txt, copied from the LICENSE file at that commit (identical to
+https://raw.githubusercontent.com/vibevoice-community/VibeVoice/952326ddb264062466a888cf32a5b2f4e803e16e/LICENSE).
+
+- vibevoice_turbo/vv_fast.py
+  - The anchor strings in _EDITS are verbatim excerpts of VibeVoiceForConditionalGenerationInference.generate()
+    (vibevoice/modular/modeling_vibevoice_inference.py). At run time the module reads the installed upstream generate()
+    source, applies the anchored edits and compiles the result; no copy of the full method is distributed here.
+  - _sample_rows() follows VibeVoiceForConditionalGenerationInference.sample_speech_tokens(), modified to draw noise per
+    batch row from per-row generators and to step only the rows that are read.
+  - row_sample() follows VibeVoiceTokenizerEncoderOutput.sample(dist_type='gaussian')
+    (vibevoice/modular/modular_vibevoice_tokenizer.py), modified to draw per voice from per-row generators.
+  - _rms_vv() and _rms_vv_conv() follow RMSNorm.forward() (vibevoice/modular/modular_vibevoice_diffusion_head.py and
+    modular_vibevoice_tokenizer.py) and ConvRMSNorm.forward() (modular_vibevoice_tokenizer.py), modified to call
+    torch.nn.functional.rms_norm for the reduction.
+- vibevoice_turbo/vv_rollback.py
+  - The anchor strings _ANCHOR, _BUDGET and _LOG (and vv_fast's _EDITS, which it reuses) are verbatim excerpts of the same
+    generate() method, patched at run time as above.
+- vibevoice_turbo/vv_voicecache.py
+  - install() re-implements the audio branch of VibeVoiceForConditionalGenerationInference._process_speech_inputs(),
+    modified to look each voice's encoding up in a cache.
+- examples/serve.py, tests/*.py
+  - Use the VibeVoiceProcessor and VibeVoiceForConditionalGenerationInference APIs; no upstream code is copied.
+
+------------------------------------------------------------------------------------------------------------------------
+2. Hugging Face transformers (Apache License 2.0, Copyright 2018- The Hugging Face team. All rights reserved.)
+------------------------------------------------------------------------------------------------------------------------
+Version compared: v4.51.3 (https://github.com/huggingface/transformers/tree/v4.51.3), files
+src/transformers/models/qwen2/modeling_qwen2.py, src/transformers/integrations/sdpa_attention.py and
+src/transformers/cache_utils.py.
+Licence text: LICENSES/transformers-Apache-2.0.txt, copied from
+https://raw.githubusercontent.com/huggingface/transformers/v4.51.3/LICENSE . The transformers repository has no NOTICE
+file at that tag (the URL .../v4.51.3/NOTICE returns 404), so there is no upstream NOTICE text to carry forward.
+
+Modified works (Apache-2.0 section 4(b): this notice states that these parts were changed):
+- vibevoice_turbo/vv_fast.py, _dual_forward(): the per-layer computation follows Qwen2DecoderLayer.forward() and
+  Qwen2Attention.forward() (projections, rotary embedding, cache update with cache_kwargs, the sliding-window condition,
+  the attention-interface call and the output reshape). Changed: the CFG positive and negative passes run as one stacked
+  batch through the projections, MLP and norms, with attention and KV caches kept separate per side.
+- vibevoice_turbo/vv_fast.py, _gqa_sdpa(): a variant of sdpa_attention_forward() (mask slicing, the
+  scaled_dot_product_attention call, the output transpose). Changed: for single-token decode with grouped KV heads, the
+  query heads that share a KV head are folded into the query length instead of copying K/V with repeat_kv; all other
+  calls go to the original function.
+- vibevoice_turbo/vv_fast.py, class SlabCache: subclasses transformers' DynamicCache; update() and crop() follow
+  DynamicCache.update() and DynamicCache.crop() (seen-token counting, negative max_length handling). Changed: keys and
+  values are written into a preallocated buffer that grows by doubling, and the cache exposes views of it.
+- vibevoice_turbo/vv_fast.py, _rms_qwen2(): follows Qwen2RMSNorm.forward(). Changed: the reduction runs in
+  torch.nn.functional.rms_norm; the casts to float32 and back and the multiplication by the weight are kept in the same order.
+
+------------------------------------------------------------------------------------------------------------------------
+3. Downloaded at run time, not distributed with this repository
+------------------------------------------------------------------------------------------------------------------------
+- MIT/ast-finetuned-audioset-10-10-0.4593 (Audio Spectrogram Transformer fine-tuned on AudioSet), loaded only by the
+  optional AST music guard in vibevoice_turbo/vv_rollback.py: "license: bsd-3-clause" in its Hugging Face model card
+  (https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593).
+- VibeVoice model weights (for example vibevoice/VibeVoice-7B, microsoft/VibeVoice-1.5B): "license: mit" in their
+  Hugging Face model cards. You download them yourself; none ship here. Reference voice clips: none ship here either.
+
+------------------------------------------------------------------------------------------------------------------------
+4. Test texts
+------------------------------------------------------------------------------------------------------------------------
+- tests/common.py (SHORT, MED) and tests/sample_jobs.json: passages from Charles Dickens, "A Christmas Carol" (1843),
+  Stave One, a public-domain work; checked against the Project Gutenberg edition (eBook #46). In sample_jobs.json some
+  quotation marks are dropped and one quoted greeting is abridged.
+- The two-speaker dialogue in tests/common.py and tests/sample_jobs.json was written for this repository (MIT).
+
+------------------------------------------------------------------------------------------------------------------------
+5. Written with an AI model
+------------------------------------------------------------------------------------------------------------------------
+- vibevoice_turbo/vv_w8w4.py (the W8A16 Triton kernel and its linear layers) was written by Google Gemini Neon and is released with
+  this repository under the MIT License (its first line carries the SPDX identifier).

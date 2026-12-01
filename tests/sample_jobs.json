@@ -1,0 +1,14 @@
+[
+ {"name": "narration_a",
+  "text": "Speaker 1: External heat and cold had little influence on Scrooge. No warmth could warm, no wintry weather chill him. No wind that blew was bitterer than he, no falling snow was more intent upon its purpose, no pelting rain less open to entreaty. Foul weather didn't know where to have him. The heaviest rain, and snow, and hail, and sleet, could boast of the advantage over him in only one respect. They often came down handsomely, and Scrooge never did.",
+  "voices": ["VibeVoice/demo/voices/en-Carter_man.wav"]},
+ {"name": "dialog_a",
+  "text": "Speaker 1: Did you remember to bring the lantern? The path gets dark under the trees.\nSpeaker 2: It's in the side pocket of my pack. Are we lost already?\nSpeaker 1: Not lost. I just can't see the trail markers in this fog.\nSpeaker 2: Then we wait here until it lifts. There's no hurry.",
+  "voices": ["VibeVoice/demo/voices/en-Carter_man.wav", "VibeVoice/demo/voices/en-Alice_woman.wav"]},
+ {"name": "narration_b",
+  "text": "Speaker 1: Oh! But he was a tight-fisted hand at the grind-stone, Scrooge! a squeezing, wrenching, grasping, scraping, clutching, covetous, old sinner! Hard and sharp as flint, from which no steel had ever struck out generous fire; secret, and self-contained, and solitary as an oyster. The cold within him froze his old features, nipped his pointed nose, shrivelled his cheek, stiffened his gait; made his eyes red, his thin lips blue; and spoke out shrewdly in his grating voice. A frosty rime was on his head, and on his eyebrows, and his wiry chin. He carried his own low temperature always about with him; he iced his office in the dog-days; and didn't thaw it one degree at Christmas.",
+  "voices": ["VibeVoice/demo/voices/en-Frank_man.wav"]},
+ {"name": "narration_dialog",
+  "text": "Speaker 1: Nobody ever stopped him in the street to say, with gladsome looks, how are you, and when will you come to see me?\nSpeaker 2: But what did Scrooge care! It was the very thing he liked. To edge his way along the crowded paths of life, warning all human sympathy to keep its distance, was what the knowing ones call nuts to Scrooge.",
+  "voices": ["VibeVoice/demo/voices/en-Frank_man.wav", "VibeVoice/demo/voices/en-Alice_woman.wav"]}
+]
