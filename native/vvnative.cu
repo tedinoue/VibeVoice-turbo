@@ -14,9 +14,11 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <curand_kernel.h>
 #include <algorithm>
 #include <cstdint>
 #include <vector>
+#include "turboc/vv_loop.hpp"
 
 typedef __nv_bfloat16 bf16;
 static cublasHandle_t g_blas = nullptr;
@@ -144,6 +146,74 @@ __global__ void k_silu_mul(const float* __restrict__ fg, const float* __restrict
     act[i] = f2b(rnd(g / (1.f + expf(-g))) * rnd(fu[i]));
 }
 
+// ---- T4 kernels: T new tokens of ONE side in one call (the prompt's prefill): causal among themselves, every earlier key
+// visible. Row r of the call is the token at position pos0 + r and slab index n + r. Same arithmetic as the step's kernels. ----
+__global__ void k_qkv_seq(const float* __restrict__ fq, const float* __restrict__ fk, const float* __restrict__ fv,
+                          const bf16* __restrict__ bq, const bf16* __restrict__ bk, const bf16* __restrict__ bv,
+                          const bf16* __restrict__ cosT, const bf16* __restrict__ sinT, bf16* __restrict__ kS, bf16* __restrict__ vS,
+                          float* __restrict__ qf, int T, int H, int KV, int D, int Hkv, int cap, int n, int pos0) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * H) return;
+    const int r = idx / H, e = idx % H, d = e % D, half = D / 2;
+    const float c = b2f(cosT[(size_t)(pos0 + r) * D + d]), s = b2f(sinT[(size_t)(pos0 + r) * D + d]);
+    const int ep = d < half ? e + half : e - half;
+    {
+        float a = rnd(fq[(size_t)r * H + e] + (bq ? b2f(bq[e]) : 0.f));
+        float p = rnd(fq[(size_t)r * H + ep] + (bq ? b2f(bq[ep]) : 0.f));
+        float rot = d < half ? -p : p;
+        qf[(size_t)r * H + e] = rnd(rnd(a * c) + rnd(rot * s));
+    }
+    if (e < KV) {
+        const int hk = e / D;
+        const size_t off = ((size_t)hk * cap + n + r) * D + d;
+        float a = rnd(fk[(size_t)r * KV + e] + (bk ? b2f(bk[e]) : 0.f));
+        float p = rnd(fk[(size_t)r * KV + ep] + (bk ? b2f(bk[ep]) : 0.f));
+        float rot = d < half ? -p : p;
+        kS[off] = f2b(rnd(a * c) + rnd(rot * s));
+        vS[off] = f2b(fv[(size_t)r * KV + e] + (bv ? b2f(bv[e]) : 0.f));
+    }
+}
+// scores[(t, hq), j] for j <= n + t; one thread per (token-head, key).
+__global__ void k_scores_seq(const float* __restrict__ qf, const bf16* __restrict__ kS, float* __restrict__ sc,
+                             int T, int H, int D, int Hq, int Hkv, int cap, int n, int Lmax, float scale) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)T * Hq * Lmax) return;
+    const int th = (int)(idx / Lmax), j = (int)(idx % Lmax), t = th / Hq, hq = th % Hq, hk = hq / (Hq / Hkv);
+    if (j > n + t) return;
+    const bf16* k = kS + ((size_t)hk * cap + j) * D;
+    const float* q = qf + (size_t)t * H + (size_t)hq * D;
+    float acc = 0.f;
+    for (int d = 0; d < D; ++d) acc = fmaf(q[d], b2f(k[d]), acc);
+    sc[idx] = acc * scale;
+}
+__global__ void k_softmax_seq(float* __restrict__ sc, int Hq, int n, int Lmax) {
+    __shared__ float sh[256];
+    const int th = blockIdx.x, tid = threadIdx.x, L = n + th / Hq + 1;
+    float* s = sc + (size_t)th * Lmax;
+    float m = -INFINITY;
+    for (int j = tid; j < L; j += 256) m = fmaxf(m, s[j]);
+    sh[tid] = m; __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] = fmaxf(sh[tid], sh[tid + o]); __syncthreads(); }
+    m = sh[0]; __syncthreads();
+    float t = 0.f;
+    for (int j = tid; j < L; j += 256) { float e = expf(s[j] - m); s[j] = e; t += e; }
+    sh[tid] = t; __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] += sh[tid + o]; __syncthreads(); }
+    const float inv = 1.f / sh[0];
+    for (int j = tid; j < L; j += 256) s[j] *= inv;
+}
+__global__ void k_attn_out_seq(const float* __restrict__ sc, const bf16* __restrict__ vS, bf16* __restrict__ out,
+                               int T, int H, int D, int Hq, int Hkv, int cap, int n, int Lmax) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * Hq * D) return;
+    const int th = idx / D, d = idx % D, t = th / Hq, hq = th % Hq, hk = hq / (Hq / Hkv), L = n + t + 1;
+    const bf16* v = vS + (size_t)hk * cap * D + d;
+    const float* p = sc + (size_t)th * Lmax;
+    float acc = 0.f;
+    for (int j = 0; j < L; ++j) acc = fmaf(p[j], b2f(v[(size_t)j * D]), acc);
+    out[(size_t)t * H + (size_t)hq * D + d] = f2b(acc);
+}
+
 // ---- N2 kernels: the diffusion head (VibeVoiceDiffusionHead) ----
 // c = round(cond_proj + temb); sc = silu(c): the input of every adaLN linear of this diffusion step.
 __global__ void k_c_silu(const float* __restrict__ fcp, const bf16* __restrict__ temb, bf16* __restrict__ sc, int total) {
@@ -212,12 +282,18 @@ __global__ void k_dw_block(bf16* __restrict__ x, const bf16* __restrict__ nx, co
     x[i] = f2b(b2f(x[i]) + rnd(b2f(gamma[c]) * rnd(acc)));
 }
 // Patches of a dense causal conv: patch[to, c*k + j] = cat(state, x)[c, to*s + j].
-__global__ void k_patch(const bf16* __restrict__ st, const bf16* __restrict__ x, bf16* __restrict__ patch, int To, int Cin, int k, int s, int ctx) {
+// Positions past the input's end read as zeros (the non-streaming path's right padding on a clip's last, partial stride).
+__global__ void k_patch(const bf16* __restrict__ st, const bf16* __restrict__ x, bf16* __restrict__ patch, int To, int Cin, int k, int s, int ctx, int Tin) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int K = Cin * k;
     if (i >= (size_t)To * K) return;
-    const int to = (int)(i / K), e = (int)(i % K), c = e / k, j = e % k;
-    patch[i] = f2b(cat_at(st, ctx, x, Cin, c, to * s + j));
+    const int to = (int)(i / K), e = (int)(i % K), c = e / k, j = e % k, p = to * s + j;
+    patch[i] = p >= ctx + Tin ? f2b(0.f) : f2b(cat_at(st, ctx, x, Cin, c, p));
+}
+// out = round(f + b): a linear on a contiguous input (addmm), one rounding.
+__global__ void k_bias_once(const float* __restrict__ f, const bf16* __restrict__ b, bf16* __restrict__ out, int total, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) out[i] = f2b(f[i] + (b ? b2f(b[i % N]) : 0.f));
 }
 __global__ void k_bias_round(const float* __restrict__ f, const bf16* __restrict__ b, bf16* __restrict__ out, int total, int N) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -255,6 +331,49 @@ __global__ void k_ola(const float* __restrict__ full, const bf16* __restrict__ b
     float acc = full[row * W + (size_t)o * k + r];
     if (row > 0) acc += full[(row - 1) * W + (size_t)o * k + s + r];
     out[i] = b ? f2b(rnd(acc) + b2f(b[o])) : f2b(acc);
+}
+
+// ---- T5 kernels: torch's CUDA random streams, reproduced (aten/src/ATen/native/cuda/DistributionTemplates.h). A call for numel
+// values runs gridDim.x blocks of 256 threads; thread i owns the Philox4x32-10 stream (seed, subsequence i, offset) and writes
+// value j of its k-th four-tuple to element i + 256 * gridDim.x * (4 k + j). kind 0: standard normal; 1: uniform on [0, 1). ----
+__global__ void k_torch_rand(float* __restrict__ out, int numel, unsigned long long seed, unsigned long long offset, int kind) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x, stride = blockDim.x * gridDim.x;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, idx, offset, &state);
+    const int rounded = ((numel - 1) / (stride * 4) + 1) * stride * 4;
+    for (int li = idx; li < rounded; li += stride * 4) {
+        const float4 r = kind == 0 ? curand_normal4(&state) : curand_uniform4(&state);
+        const float v[4] = {r.x, r.y, r.z, r.w};
+        for (int ii = 0; ii < 4; ++ii) {
+            const int l = li + stride * ii;
+            if (l < numel) out[l] = kind == 0 ? v[ii] : (v[ii] == 1.0f ? 0.0f : v[ii]);
+        }
+    }
+}
+
+// The sinusoid of TimestepEmbedder.timestep_embedding for one timestep value t (already rounded to bf16, as t.to(bf16) is):
+// out[i] = cos(t f_i) for i < half, sin(t f_(i - half)) after; f_j = exp(-ln(10000) j / half), all in fp32, stored bf16.
+__global__ void k_tfreq(bf16* __restrict__ out, float t, int half) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * half) return;
+    const int j = i % half;
+    const float a = t * expf((-9.210340371976184f * (float)j) / (float)half);
+    out[i] = f2b(i < half ? cosf(a) : sinf(a));
+}
+__global__ void k_round_silu(const float* __restrict__ f, bf16* __restrict__ out, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float v = rnd(f[i]);
+    out[i] = f2b(v / (1.f + expf(-v)));
+}
+// The RoPE tables of Qwen2RotaryEmbedding for positions 0 .. n - 1: emb = pos * inv_freq (fp32), cos and sin stored bf16,
+// the half-table repeated (cat(freqs, freqs)).
+__global__ void k_rope(bf16* __restrict__ cosT, bf16* __restrict__ sinT, const float* __restrict__ inv, int n, int D) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)n * D) return;
+    const int pos = (int)(i / D), d = (int)(i % D);
+    const float a = (float)pos * inv[d % (D / 2)];
+    cosT[i] = f2b(cosf(a)); sinT[i] = f2b(sinf(a));
 }
 
 struct Layer { const bf16 *ln1, *wq, *bq, *wk, *bk, *wv, *bv, *wo, *ln2, *wg, *wu, *wd; };
@@ -369,7 +488,7 @@ int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* cons
     LM& m = g_lm;
     if (!m.L || !m.normw) return -1;
     const int R = 2 * B, H = m.H, D = m.D, KV = m.KV, I = m.I;
-    if (R > m.maxR || n[0] >= cap[0] || n[1] >= cap[1] || pos[0] >= m.tab || pos[1] >= m.tab || pos[0] < 0 || pos[1] < 0) return -4;
+    if (B < 1 || R > m.maxR || n[0] >= cap[0] || n[1] >= cap[1] || pos[0] >= m.tab || pos[1] >= m.tab || pos[0] < 0 || pos[1] < 0) return -4;
     if (kstart[0] < 0 || kstart[1] < 0 || kstart[0] > n[0] || kstart[1] > n[1]) return -4;
     const int LP = n[0] + 1, LN = n[1] + 1, Lmax = LP > LN ? LP : LN;
     const size_t need = (size_t)R * m.Hq * Lmax;
@@ -401,6 +520,108 @@ int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* cons
     }
     k_rmsnorm<<<R, 256>>>(m.h, m.normw, out, H, m.eps);
     CU(cudaGetLastError());
+    return 0;
+}
+
+// T new tokens of one side in one call, causal among themselves, after n keys already in that side's slabs (all visible):
+// the prompt's prefill, in chunks of at most max_rows tokens, and the negative side's first token. emb [T, H] bf16; out [T, H]:
+// the final-norm hidden states. kptr, vptr: L slabs, each [1, Hkv, cap, D]. The tokens take positions pos0 .. pos0 + T - 1
+// and slab indices n .. n + T - 1; the caller counts them.
+int vvn_lm_tokens(const bf16* emb, bf16* out, int T, void* const* kptr, void* const* vptr, int cap, int n, int pos0) {
+    LM& m = g_lm;
+    if (!m.L || !m.normw) return -1;
+    const int H = m.H, D = m.D, KV = m.KV, I = m.I;
+    if (T < 1 || T > m.maxR || n < 0 || n + T > cap || pos0 < 0 || pos0 + T > m.tab) return -4;
+    const int Lmax = n + T;
+    const size_t need = (size_t)T * m.Hq * Lmax;
+    if (need > m.sc_cap) {
+        if (m.sc) CU(cudaFree(m.sc));
+        m.sc = nullptr; m.sc_cap = 0;
+        CU(cudaMalloc(&m.sc, need * sizeof(float))); m.sc_cap = need;
+    }
+    CU(cudaMemcpyAsync(m.h, emb, (size_t)T * H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    for (int i = 0; i < m.L; ++i) {
+        const Layer& l = m.layers[i];
+        bf16 *kS = (bf16*)kptr[i], *vS = (bf16*)vptr[i];
+        k_rmsnorm<<<T, 256>>>(m.h, l.ln1, m.x, H, m.eps);
+        BL(gemm_f32(m.x, l.wq, m.fq, T, H, H)); BL(gemm_f32(m.x, l.wk, m.fk, T, KV, H)); BL(gemm_f32(m.x, l.wv, m.fv, T, KV, H));
+        k_qkv_seq<<<GRID((size_t)T * H)>>>(m.fq, m.fk, m.fv, l.bq, l.bk, l.bv, m.cosT, m.sinT, kS, vS, m.qf, T, H, KV, D, m.Hkv, cap, n, pos0);
+        k_scores_seq<<<GRID(need)>>>(m.qf, kS, m.sc, T, H, D, m.Hq, m.Hkv, cap, n, Lmax, m.scale);
+        k_softmax_seq<<<T * m.Hq, 256>>>(m.sc, m.Hq, n, Lmax);
+        k_attn_out_seq<<<GRID((size_t)T * H)>>>(m.sc, vS, m.att, T, H, D, m.Hq, m.Hkv, cap, n, Lmax);
+        BL(gemm_f32(m.att, l.wo, m.fo, T, H, H));
+        k_resid<<<GRID((size_t)T * H)>>>(m.h, m.fo, T * H);
+        k_rmsnorm<<<T, 256>>>(m.h, l.ln2, m.x, H, m.eps);
+        BL(gemm_f32(m.x, l.wg, m.fg, T, I, H)); BL(gemm_f32(m.x, l.wu, m.fu, T, I, H));
+        k_silu_mul<<<GRID((size_t)T * I)>>>(m.fg, m.fu, m.act, T * I);
+        BL(gemm_f32(m.act, l.wd, m.fo, T, H, I));
+        k_resid<<<GRID((size_t)T * H)>>>(m.h, m.fo, T * H);
+    }
+    k_rmsnorm<<<T, 256>>>(m.h, m.normw, out, H, m.eps);
+    CU(cudaGetLastError());
+    return 0;
+}
+
+// numel values from the stream of a torch CUDA generator with this seed, at this offset (0 after manual_seed): out [numel] fp32.
+// kind 0 = torch.randn, 1 = torch.rand (both for dtype float32). next_offset receives the generator's offset after the call.
+int vvn_torch_rand(float* out, int numel, unsigned long long seed, unsigned long long offset, int kind, unsigned long long* next_offset) {
+    if (numel < 1) return -4;
+    static int max_blocks = 0;
+    if (!max_blocks) {
+        int dev = 0; cudaDeviceProp pr;
+        CU(cudaGetDevice(&dev)); CU(cudaGetDeviceProperties(&pr, dev));
+        max_blocks = pr.multiProcessorCount * (pr.maxThreadsPerMultiProcessor / 256);
+    }
+    const unsigned grid = (unsigned)std::min<long long>(max_blocks, ((long long)numel + 255) / 256);
+    k_torch_rand<<<grid, 256>>>(out, numel, seed, offset, kind);
+    CU(cudaGetLastError());
+    if (next_offset) *next_offset = offset + (unsigned long long)(((long long)numel - 1) / (256LL * grid * 4) + 1) * 4;
+    return 0;
+}
+
+// Host arithmetic of the loop (native/turboc/vv_loop.hpp), exported for the tests.
+int vvn_sample_token(const float* logits, int n, int do_sample, float temperature, float top_p, float u) {
+    return vv::sample_token(logits, n, do_sample != 0, temperature, top_p, u);
+}
+int vvn_sample_tokens(const float* logits, int rows, int n, int do_sample, float temperature, float top_p, const float* u, int* out) {
+    for (int r = 0; r < rows; ++r) out[r] = vv::sample_token(logits + (size_t)r * n, n, do_sample != 0, temperature, top_p, u[r]);
+    return 0;
+}
+int vvn_solver_tables(int steps, int train, long long* timesteps, float* sigmas, float* coef) {
+    if (steps < 1 || train < 2) return -4;
+    const vv::Solver s = vv::solver_tables(steps, train);
+    for (int k = 0; k < steps; ++k) timesteps[k] = s.timesteps[k];
+    for (int k = 0; k <= steps; ++k) sigmas[k] = s.sigmas[k];
+    for (int k = 0; k < steps * 5; ++k) coef[k] = s.coef[k];
+    return 0;
+}
+// The head's timestep embedding t_embedder(t) for one timestep, written to `rows` rows of out [rows, H] bf16.
+// w1 [H, F] and w2 [H, H]: the embedder's two linears (no bias). F: the frequency embedding size (256).
+int vvn_temb(long long t, const bf16* w1, const bf16* w2, bf16* out, int H, int F, int rows) {
+    if (!g_blas) return -1;
+    static bf16 *fr = nullptr, *a = nullptr; static float* f = nullptr; static int cap = 0;
+    if (H > cap || !fr) {
+        if (fr) { CU(cudaFree(fr)); CU(cudaFree(a)); CU(cudaFree(f)); }
+        CU(cudaMalloc(&fr, 4096 * sizeof(bf16))); CU(cudaMalloc(&a, (size_t)H * sizeof(bf16))); CU(cudaMalloc(&f, (size_t)H * sizeof(float))); cap = H;
+    }
+    if (F > 4096 || F % 2 || rows < 1) return -4;
+    const float tb = __bfloat162float(__float2bfloat16((float)t));   // t.repeat(rows).to(bf16)
+    k_tfreq<<<GRID(F)>>>(fr, tb, F / 2);
+    BL(gemm_f32(fr, w1, f, 1, H, F));
+    k_round_silu<<<GRID(H)>>>(f, a, H);
+    BL(gemm_f32(a, w2, f, 1, H, H));
+    k_bias_once<<<GRID(H)>>>(f, nullptr, out, H, H);
+    for (int r = 1; r < rows; ++r) CU(cudaMemcpyAsync(out + (size_t)r * H, out, (size_t)H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    CU(cudaGetLastError());
+    return 0;
+}
+// cos, sin [n, D] bf16 for positions 0 .. n - 1 from inv_freq [D / 2] (host floats).
+int vvn_rope_table(bf16* cosT, bf16* sinT, int n, int D, const float* inv_freq) {
+    float* inv = nullptr;
+    CU(cudaMalloc(&inv, (size_t)(D / 2) * sizeof(float)));
+    CU(cudaMemcpy(inv, inv_freq, (size_t)(D / 2) * sizeof(float), cudaMemcpyHostToDevice));
+    k_rope<<<GRID((size_t)n * D)>>>(cosT, sinT, inv, n, D);
+    CU(cudaDeviceSynchronize()); CU(cudaFree(inv));
     return 0;
 }
 
@@ -504,7 +725,7 @@ int vvn_net_finish(int id) {
         } else if (o.kind == OP_CONVTR) {
             mpatch = std::max(mpatch, (size_t)(T + 1) * o.Cin); mf = std::max(mf, (size_t)(T + 1) * o.Cout * o.k); T = T * o.s; C = o.Cout;
         } else {
-            mact = std::max(mact, (size_t)T * o.Cout); mf = std::max(mf, (size_t)T * o.Cout);
+            mact = std::max(mact, (size_t)T * o.Cout); mf = std::max(mf, (size_t)T * std::max(o.Cin, o.Cout));
         }
         mx = std::max(mx, (size_t)T * C);
     }
@@ -516,34 +737,41 @@ int vvn_net_finish(int id) {
 // One frame. in: [T0, C0] bf16; out: the network's output, bf16. Per conv layer in order (blocks count their depthwise conv):
 // st_in[i] its state [C, st_in_len[i]] or null (null with a length = zeros; length 0 = no state yet), st_out[i] where to write
 // the new state [C, st_out_len[i]].
-int vvn_net_run(int id, const bf16* in, bf16* out, void* const* st_in, const int* st_in_len, void* const* st_out, const int* st_out_len) {
+// vvn_net_run_T: the same for an input of Tin <= T0 time steps (a chunk of a longer input). fin = 0: Tin must divide through
+// every stride (a whole number of frames). fin = 1: the input's last chunk, any length; a stride that runs past the end
+// reads zeros, as the non-streaming convolution's right padding does. A null st_out[i] skips writing that state. t_out
+// receives the output's number of time steps.
+int vvn_net_run_T(int id, const bf16* in, int Tin, int fin, bf16* out, void* const* st_in, const int* st_in_len, void* const* st_out, const int* st_out_len, int* t_out) {
     if (id < 0 || id >= (int)g_nets.size() || !g_nets[id].ready) return -3;
     CNet& n = g_nets[id];
-    bf16 *cur = n.xa, *oth = n.xb; int T = n.T0, C = n.C0, sl = 0;
+    if (Tin < 1 || Tin > n.T0) return -4;
+    bf16 *cur = n.xa, *oth = n.xb; int T = Tin, C = n.C0, sl = 0;
     CU(cudaMemcpyAsync(cur, in, (size_t)T * C * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
     for (const COp& o : n.ops) {
         const bf16* si = (const bf16*)st_in[sl]; bf16* so = (bf16*)st_out[sl]; const int li = st_in_len[sl], lo = st_out_len[sl];
         if (o.kind == OP_CONV) {
-            if (li != o.ctx || lo != o.ctx) return -8;
-            const int To = (T + o.ctx - o.k) / o.s + 1, K = o.Cin * o.k;
-            k_patch<<<GRID((size_t)To * K)>>>(si, cur, n.patch, To, o.Cin, o.k, o.s, o.ctx);
+            if (li != o.ctx || (so && lo != o.ctx)) return -8;
+            const int num = T + o.ctx - o.k + o.s;                    // To = ceil(num / s), as get_extra_padding_for_conv1d
+            if (num <= 0 || (!fin && num % o.s)) return -7;
+            const int To = (num + o.s - 1) / o.s, K = o.Cin * o.k;
+            k_patch<<<GRID((size_t)To * K)>>>(si, cur, n.patch, To, o.Cin, o.k, o.s, o.ctx, T);
             BL(gemm_f32(n.patch, o.w, n.f, To, o.Cout, K));
             k_bias_round<<<GRID((size_t)To * o.Cout)>>>(n.f, o.b, oth, To * o.Cout, o.Cout);
-            k_state<<<GRID((size_t)C * lo)>>>(si, li, cur, so, lo, T, C);
+            if (so && lo > 0) k_state<<<GRID((size_t)C * lo)>>>(si, li, cur, so, lo, T, C);
             bf16* t_ = cur; cur = oth; oth = t_; T = To; C = o.Cout;
         } else if (o.kind == OP_CONVTR) {
-            if (li < 0 || li > o.ctx || lo != (li + T < o.ctx ? li + T : o.ctx)) return -8;
+            if (!so || li < 0 || li > o.ctx || lo != (li + T < o.ctx ? li + T : o.ctx)) return -8;
             const int hp = li > 0 ? 1 : 0;
             k_tr_rows<<<GRID((size_t)(T + hp) * C)>>>(si, li, cur, n.patch, T, C, hp);
             BL(gemm_f32_n(n.patch, o.w, n.f, T + hp, o.Cout * o.k, C));
             k_ola<<<GRID((size_t)T * o.s * o.Cout)>>>(n.f, o.b, oth, T, o.Cout, o.k, o.s, hp);
-            k_state<<<GRID((size_t)C * lo)>>>(si, li, cur, so, lo, T, C);
+            if (lo > 0) k_state<<<GRID((size_t)C * lo)>>>(si, li, cur, so, lo, T, C);
             bf16* t_ = cur; cur = oth; oth = t_; T = T * o.s; C = o.Cout;
         } else {
-            if (li != o.ctx || lo != o.ctx) return -8;
+            if (li != o.ctx || (so && lo != o.ctx)) return -8;
             const int F = o.Cout;
             k_rmsnorm<<<T, 256>>>(cur, o.n1, n.nx, C, n.eps);
-            k_state<<<GRID((size_t)C * lo)>>>(si, li, n.nx, so, lo, T, C);
+            if (so && lo > 0) k_state<<<GRID((size_t)C * lo)>>>(si, li, n.nx, so, lo, T, C);
             k_dw_block<<<GRID((size_t)T * C)>>>(cur, n.nx, o.w, o.b, o.gamma, si, T, C, o.k, o.ctx);
             k_rmsnorm<<<T, 256>>>(cur, o.n2, n.nx, C, n.eps);
             BL(gemm_f32(n.nx, o.w1, n.f, T, F, C));
@@ -554,6 +782,31 @@ int vvn_net_run(int id, const bf16* in, bf16* out, void* const* st_in, const int
         ++sl;
     }
     CU(cudaMemcpyAsync(out, cur, (size_t)T * C * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    CU(cudaGetLastError());
+    if (t_out) *t_out = T;
+    return 0;
+}
+int vvn_net_run(int id, const bf16* in, bf16* out, void* const* st_in, const int* st_in_len, void* const* st_out, const int* st_out_len) {
+    if (id < 0 || id >= (int)g_nets.size()) return -3;
+    return vvn_net_run_T(id, in, g_nets[id].T0, 0, out, st_in, st_in_len, st_out, st_out_len, nullptr);
+}
+
+// A speech connector (fc1 with bias, RMSNorm, fc2 with bias) on T rows: x [T, Cin] -> out [T, H], bf16.
+static bf16 *g_cx = nullptr; static float* g_cf = nullptr; static size_t g_ccap = 0;
+int vvn_connector(const bf16* x, bf16* out, int T, int Cin, int H, const bf16* w1, const bf16* b1, const bf16* normw, const bf16* w2, const bf16* b2, float eps) {
+    if (!g_blas) return -1;
+    const size_t need = (size_t)T * H;
+    if (need > g_ccap) {
+        if (g_cx) { CU(cudaFree(g_cx)); CU(cudaFree(g_cf)); }
+        g_cx = nullptr; g_cf = nullptr; g_ccap = 0;
+        CU(cudaMalloc(&g_cx, 2 * need * sizeof(bf16))); CU(cudaMalloc(&g_cf, need * sizeof(float))); g_ccap = need;
+    }
+    bf16 *a = g_cx, *nx = g_cx + need;
+    BL(gemm_f32(x, w1, g_cf, T, H, Cin));
+    k_bias_once<<<GRID(need)>>>(g_cf, b1, a, (int)need, H);
+    k_rmsnorm<<<T, 256>>>(a, normw, nx, H, eps);
+    BL(gemm_f32(nx, w2, g_cf, T, H, H));
+    k_bias_once<<<GRID(need)>>>(g_cf, b2, out, (int)need, H);
     CU(cudaGetLastError());
     return 0;
 }

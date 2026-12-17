@@ -44,20 +44,35 @@ private:
         if (sb.st_size < 8) throw std::runtime_error("vv_safetensors: file too short: " + path);
         uint64_t hlen; memcpy(&hlen, base, 8);
         if (8 + hlen > (uint64_t)sb.st_size) throw std::runtime_error("vv_safetensors: bad header length in " + path);
-        std::string header((const char*)base + 8, hlen); JsonParser p(header); Json j = p.value(); const uint8_t* data = base + 8 + hlen; const size_t dlen = sb.st_size - 8 - hlen;
+        std::string header((const char*)base + 8, hlen); JsonParser p(header); Json j = p.document(); const uint8_t* data = base + 8 + hlen; const size_t dlen = sb.st_size - 8 - hlen;
+        if (j.kind != Json::Obj) throw std::runtime_error("vv_safetensors: the header is not a JSON object: " + path);
+        // a whole number in [0, 2^53], the range a JSON number carries exactly
+        auto whole = [&](const Json& v, const std::string& name) -> uint64_t {
+            if (v.kind != Json::Num || !(v.num >= 0.0) || v.num > 9007199254740992.0 || v.num != (double)(uint64_t)v.num) throw std::runtime_error("vv_safetensors: bad number in the entry for " + name);
+            return (uint64_t)v.num; };
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
         for (auto& kv : j.obj) {
             if (kv.first == "__metadata__") continue;
+            try { utf8_decode(kv.first); } catch (const std::exception&) { throw std::runtime_error("vv_safetensors: a tensor name is not valid UTF-8 in " + path); }
             const Json *dt = kv.second.get("dtype"), *sh = kv.second.get("shape"), *off = kv.second.get("data_offsets");
-            if (!dt || !sh || !off || off->arr.size() != 2) throw std::runtime_error("vv_safetensors: bad entry for " + kv.first);
-            Tensor t; t.dtype = dt->str; for (auto& d : sh->arr) t.shape.push_back((int64_t)d.num);
-            const size_t b = (size_t)off->arr[0].num, e = (size_t)off->arr[1].num;
+            if (kv.second.kind != Json::Obj || !dt || dt->kind != Json::Str || !sh || sh->kind != Json::Arr || !off || off->kind != Json::Arr || off->arr.size() != 2) throw std::runtime_error("vv_safetensors: bad entry for " + kv.first);
+            Tensor t; t.dtype = dt->str;
+            const uint64_t bpe = t.dtype == "BF16" || t.dtype == "F16" || t.dtype == "I16" ? 2 : t.dtype == "F32" || t.dtype == "I32" ? 4 : t.dtype == "F64" || t.dtype == "I64" ? 8 : t.dtype == "U8" || t.dtype == "I8" || t.dtype == "BOOL" ? 1 : 0;
+            if (bpe == 0) throw std::runtime_error("vv_safetensors: unsupported dtype " + t.dtype + " for " + kv.first);
+            uint64_t count = 1; bool over = false;
+            for (auto& d : sh->arr) { const uint64_t v = whole(d, kv.first); t.shape.push_back((int64_t)v); if (v != 0 && count > UINT64_MAX / v) over = true; else count *= v; }
+            const uint64_t b = whole(off->arr[0], kv.first), e = whole(off->arr[1], kv.first);
             if (e < b || e > dlen) throw std::runtime_error("vv_safetensors: offsets out of range for " + kv.first);
-            t.data = data + b; t.nbytes = e - b;
-            const int64_t bpe = t.dtype == "BF16" || t.dtype == "F16" || t.dtype == "I16" ? 2 : t.dtype == "F32" || t.dtype == "I32" ? 4 : t.dtype == "F64" || t.dtype == "I64" ? 8 : t.dtype == "U8" || t.dtype == "I8" || t.dtype == "BOOL" ? 1 : 0;
-            if (bpe == 0 || (size_t)(t.numel() * bpe) != t.nbytes) throw std::runtime_error("vv_safetensors: size does not match shape and dtype for " + kv.first);
+            t.data = data + b; t.nbytes = (size_t)(e - b);
+            for (auto& d : sh->arr) if (d.num == 0.0) { over = false; count = 0; }   // a zero dimension: no elements, whatever the others say
+            if (over || count > UINT64_MAX / bpe || count * bpe != e - b) throw std::runtime_error("vv_safetensors: size does not match shape and dtype for " + kv.first);
             if (t_.count(kv.first)) throw std::runtime_error("vv_safetensors: tensor in two files: " + kv.first);
-            t_[kv.first] = std::move(t);
+            spans.emplace_back(b, e); t_[kv.first] = std::move(t);
         }
+        // as the safetensors library requires: the tensors tile the data exactly, with no overlap, gap or tail
+        std::sort(spans.begin(), spans.end()); uint64_t at = 0;
+        for (auto& sp : spans) { if (sp.first != at) throw std::runtime_error("vv_safetensors: the tensors overlap or leave a gap in " + path); at = sp.second; }
+        if (at != dlen) throw std::runtime_error("vv_safetensors: data after the last tensor in " + path);
     }
 };
 // Two order-sensitive checksums over a tensor's bytes as little-endian 64-bit words (the tail zero-padded): the sum of the

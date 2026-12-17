@@ -1,34 +1,55 @@
 #!/usr/bin/env python3
-"""gen_unicode.py: write vv_unicode.inc, the Unicode tables the C++ text tokenizer needs (ranges, sorted, inclusive):
-letters (general category L*), numbers (N*), white space (the regex engines' \\s), and the code points that make a text
-"possibly not NFC" (NFC quick check No or Maybe, or a non-zero combining class): the binary refuses such text instead of
-carrying a normalizer. Run with the Python that runs the reference tokenizer, so both use one Unicode version."""
+"""gen_unicode.py: write vv_unicode.inc, the Unicode tables the C++ text side needs (sorted, inclusive ranges).
+Every table is read off the software it has to agree with, so the Unicode version is that software's, whatever it is:
+  VV_L, VV_N, VV_WS   what \\p{L}, \\p{N} and \\s match in the regular-expression engine of the `tokenizers` library (the engine
+                      that runs the Qwen2 pre-tokenizer's pattern): each code point is put through that engine.
+  VV_NOT_NFC          code points that make a text "possibly not NFC" for the `tokenizers` NFC normalizer: the character
+                      changes under NFC, or it is a non-starter (it reorders against a mark under NFD), or it can compose
+                      with what precedes it (it is a later code point of some character's decomposition). The binary
+                      refuses text holding one instead of carrying a normalizer.
+  VV_PYSPACE          str.isspace() of the Python that runs the reference processor (its strip() and its \\s in re).
+  VV_PYDIGIT0         the zero of every run of ten decimal digits that Python's \\d and int() read.
+Run with the Python (and the tokenizers library) that runs the reference:  python gen_unicode.py [vv_unicode.inc]"""
 import sys, unicodedata as U
-def ranges(pred):
-    out, start = [], None
-    for cp in range(0x110000):
-        ok = pred(cp)
-        if ok and start is None: start = cp
-        if not ok and start is not None: out.append((start, cp - 1)); start = None
-    if start is not None: out.append((start, 0x10FFFF))
-    return out
-cat = [U.category(chr(c)) for c in range(0x110000)]
-WS = {0x9, 0xA, 0xB, 0xC, 0xD, 0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000} | set(range(0x2000, 0x200B))
-maybe = set(range(0x1161, 0x1176)) | set(range(0x11A8, 0x11C3))
-for c in range(0x110000):
-    d = U.decomposition(chr(c))
-    if d and not d.startswith("<"):
-        p = d.split()
-        if len(p) == 2: maybe.add(int(p[1], 16))
-def not_nfc(c):
-    if 0xD800 <= c <= 0xDFFF: return True
-    ch = chr(c)
-    return U.normalize("NFC", ch) != ch or c in maybe or U.combining(ch) != 0
-T = {"VV_L": ranges(lambda c: cat[c][0] == "L"), "VV_N": ranges(lambda c: cat[c][0] == "N"), "VV_WS": ranges(lambda c: c in WS), "VV_NOT_NFC": ranges(not_nfc)}
+import tokenizers
+from tokenizers import Regex, normalizers, pre_tokenizers
+CPS = [c for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF]
+def ranges(cps):
+    out = []
+    for c in sorted(cps):
+        if out and out[-1][1] == c - 1: out[-1][1] = c
+        else: out.append([c, c])
+    return [tuple(x) for x in out]
+def engine_class(pattern):
+    """The code points one of which the engine matches with `pattern`. The text is every code point with U+0001 between them
+    (U+0001 is in none of the classes); with behavior "isolated" every match is a piece of its own, so a one-character
+    piece at an even offset is a match."""
+    text = "\x01".join(chr(c) for c in CPS)
+    got = set()
+    for piece, (a, b) in pre_tokenizers.Split(Regex(pattern), behavior="isolated").pre_tokenize_str(text):
+        if b - a == 1 and a % 2 == 0: got.add(CPS[a // 2])
+    return got
+L, N, WS = engine_class(r"\p{L}"), engine_class(r"\p{N}"), engine_class(r"\s")
+assert ord("A") in L and 0x4E00 in L and ord("5") not in L and 0x1F600 not in L and ord("5") in N and ord(" ") in WS and ord("\n") in WS and ord("a") not in WS and 1 not in (L | N | WS), "the engine probe misread its output"
+nfc, nfd = normalizers.NFC().normalize_str, normalizers.NFD().normalize_str
+bad = set()
+for c in CPS:
+    ch = chr(c); d = nfd(ch)
+    if nfc(ch) != ch: bad.add(c)
+    if len(d) > 1: bad.update(ord(x) for x in d[1:])            # these can compose with what precedes them
+    elif nfd("\u0301" + ch) != "\u0301" + ch or nfd(ch + "\u0316") != ch + "\u0316": bad.add(c)   # a non-starter: it reorders against a mark
+assert 0x301 in bad and 0x1161 in bad and 0x11A8 in bad and 0xE9 not in bad and ord("a") not in bad and 0xAC00 not in bad and 0x212B in bad and 0xE48 in bad, "the NFC probe misread its output"
+pyspace = {c for c in CPS if chr(c).isspace()}
+zeros = [c for c in CPS if U.decimal(chr(c), None) == 0]
+assert all(U.decimal(chr(z + k), None) == k for z in zeros for k in range(10)) and sum(1 for c in CPS if U.decimal(chr(c), None) is not None) == 10 * len(zeros), "decimal digits are not runs of ten"
+T = {"VV_L": ranges(L), "VV_N": ranges(N), "VV_WS": ranges(WS), "VV_NOT_NFC": ranges(bad | set(range(0xD800, 0xE000))), "VV_PYSPACE": ranges(pyspace)}
 with open(sys.argv[1] if len(sys.argv) > 1 else "vv_unicode.inc", "w") as f:
-    f.write(f"// generated by gen_unicode.py from Unicode {U.unidata_version}; do not edit\n")
+    f.write(f"// generated by gen_unicode.py from tokenizers {tokenizers.__version__} (regular expressions and NFC) and Python {sys.version.split()[0]} (Unicode {U.unidata_version}: white space and digits of the script parser); do not edit\n")
     for name, r in T.items():
         f.write(f"static const uint32_t {name}[][2] = {{\n")
         for i in range(0, len(r), 8): f.write("  " + " ".join("{0x%X,0x%X}," % x for x in r[i:i + 8]) + "\n")
         f.write(f"}};\nstatic const size_t {name}_N = {len(r)};\n")
-print({k: len(v) for k, v in T.items()}, U.unidata_version)
+    f.write("static const uint32_t VV_PYDIGIT0[] = {\n")
+    for i in range(0, len(zeros), 12): f.write("  " + " ".join("0x%X," % z for z in zeros[i:i + 12]) + "\n")
+    f.write(f"}};\nstatic const size_t VV_PYDIGIT0_N = {len(zeros)};\n")
+print({k: len(v) for k, v in T.items()}, "digit runs", len(zeros), "| tokenizers", tokenizers.__version__, "| Python Unicode", U.unidata_version)

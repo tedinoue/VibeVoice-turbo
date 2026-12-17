@@ -35,6 +35,8 @@ inline std::vector<uint32_t> utf8_decode(const std::string& s) {
         else if ((c >> 3) == 30) { cp = c & 0x07; k = 4; } else throw std::runtime_error("vv_text: invalid UTF-8");
         if (i + k > n) throw std::runtime_error("vv_text: truncated UTF-8");
         for (int j = 1; j < k; ++j) { unsigned char d = s[i + j]; if ((d >> 6) != 2) throw std::runtime_error("vv_text: invalid UTF-8"); cp = (cp << 6) | (d & 0x3F); }
+        // the shortest form only, no surrogates, nothing above U+10FFFF
+        if ((k == 2 && cp < 0x80) || (k == 3 && cp < 0x800) || (k == 4 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) throw std::runtime_error("vv_text: invalid UTF-8");
         out.push_back(cp); i += k;
     }
     return out;
@@ -57,8 +59,10 @@ struct Json {
     const Json* get(const std::string& k) const { for (auto& kv : obj) if (kv.first == k) return &kv.second; return nullptr; }
 };
 struct JsonParser {
-    const std::string& s; size_t i = 0;
+    const std::string& s; size_t i = 0; int depth = 0;
     explicit JsonParser(const std::string& t) : s(t) {}
+    // The whole text as one value: nothing but white space may follow it.
+    Json document() { Json j = value(); ws(); if (i != s.size()) fail("text after the value"); return j; }
     void ws() { while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r')) ++i; }
     [[noreturn]] void fail(const char* m) { throw std::runtime_error(std::string("vv_text: JSON: ") + m + " at byte " + std::to_string(i)); }
     uint32_t hex4() { if (i + 4 > s.size()) fail("short \\u"); uint32_t v = 0; for (int k = 0; k < 4; ++k) { char c = s[i++]; v <<= 4;
@@ -72,26 +76,35 @@ struct JsonParser {
             switch (e) {
                 case 'n': out += '\n'; break; case 't': out += '\t'; break; case 'r': out += '\r'; break; case 'b': out += '\b'; break; case 'f': out += '\f'; break;
                 case 'u': { uint32_t cp = hex4();
-                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.size() && s[i] == '\\' && s[i + 1] == 'u') { i += 2; uint32_t lo = hex4(); cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); }
+                    if (cp >= 0xDC00 && cp <= 0xDFFF) fail("lone surrogate");
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (!(i + 1 < s.size() && s[i] == '\\' && s[i + 1] == 'u')) fail("lone surrogate");
+                        i += 2; uint32_t lo = hex4(); if (lo < 0xDC00 || lo > 0xDFFF) fail("lone surrogate");
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); }
                     utf8_append(out, cp); break; }
-                default: out += e;
+                case '"': case '\\': case '/': out += e; break;
+                default: fail("bad escape");
             }
         }
         if (i >= s.size()) fail("unterminated string"); ++i; return out;
     }
     Json value() {
         ws(); if (i >= s.size()) fail("unexpected end"); Json j; char c = s[i];
-        if (c == '{') { j.kind = Json::Obj; ++i; ws(); if (s[i] == '}') { ++i; return j; }
-            for (;;) { ws(); std::string k = string(); ws(); if (s[i] != ':') fail("expected ':'"); ++i; j.obj.emplace_back(std::move(k), value()); ws();
-                if (s[i] == ',') { ++i; continue; } if (s[i] == '}') { ++i; return j; } fail("expected ',' or '}'"); } }
-        if (c == '[') { j.kind = Json::Arr; ++i; ws(); if (s[i] == ']') { ++i; return j; }
-            for (;;) { j.arr.push_back(value()); ws(); if (s[i] == ',') { ++i; continue; } if (s[i] == ']') { ++i; return j; } fail("expected ',' or ']'"); } }
+        struct Depth { int& d; explicit Depth(int& x) : d(x) { ++d; } ~Depth() { --d; } } guard(depth);
+        if (depth > 128) fail("nested too deep");
+        if (c == '{') { j.kind = Json::Obj; ++i; ws(); if (i < s.size() && s[i] == '}') { ++i; return j; }
+            for (;;) { ws(); if (i >= s.size()) fail("unexpected end"); std::string k = string(); ws(); if (i >= s.size() || s[i] != ':') fail("expected ':'"); ++i; j.obj.emplace_back(std::move(k), value()); ws();
+                if (i < s.size() && s[i] == ',') { ++i; continue; } if (i < s.size() && s[i] == '}') { ++i; return j; } fail("expected ',' or '}'"); } }
+        if (c == '[') { j.kind = Json::Arr; ++i; ws(); if (i < s.size() && s[i] == ']') { ++i; return j; }
+            for (;;) { j.arr.push_back(value()); ws(); if (i < s.size() && s[i] == ',') { ++i; continue; } if (i < s.size() && s[i] == ']') { ++i; return j; } fail("expected ',' or ']'"); } }
         if (c == '"') { j.kind = Json::Str; j.str = string(); return j; }
         if (s.compare(i, 4, "true") == 0) { i += 4; j.kind = Json::Bool; j.b = true; return j; }
         if (s.compare(i, 5, "false") == 0) { i += 5; j.kind = Json::Bool; return j; }
         if (s.compare(i, 4, "null") == 0) { i += 4; return j; }
         size_t e = i; while (e < s.size() && (s[e] == '-' || s[e] == '+' || s[e] == '.' || s[e] == 'e' || s[e] == 'E' || (s[e] >= '0' && s[e] <= '9'))) ++e;
-        if (e == i) fail("unexpected character"); j.kind = Json::Num; j.num = std::stod(s.substr(i, e - i)); i = e; return j;
+        if (e == i) fail("unexpected character"); j.kind = Json::Num;
+        try { size_t used = 0; const std::string t = s.substr(i, e - i); j.num = std::stod(t, &used); if (used != t.size()) fail("bad number"); } catch (const std::logic_error&) { fail("bad number"); }
+        i = e; return j;
     }
 };
 inline std::string slurp(const std::string& path) {
@@ -203,25 +216,41 @@ private:
 };
 
 // ---- the processor's prompt (VibeVoiceProcessor._process_single) ----
-struct Line { int speaker; std::string text; };
+struct Line { long long speaker; std::string text; };
 struct Prompt { std::vector<int> ids; std::vector<char> speech_mask; std::vector<Line> lines; int n_speakers = 0; };
 
-inline std::string strip(const std::string& s) {
-    size_t a = 0, b = s.size(); auto sp = [](unsigned char ch) { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f'; };
-    while (a < b && sp(s[a])) ++a; while (b > a && sp(s[b - 1])) --b; return s.substr(a, b - a);
+// Python's str.isspace(), which str.strip() and the regular expression's \s use for text.
+inline bool py_space(uint32_t c) { return in_ranges(VV_PYSPACE, VV_PYSPACE_N, c); }
+// A decimal digit as Python's \d and int() read it (any script's digits): its value, or -1.
+inline int py_digit(uint32_t c) {
+    size_t lo = 0, hi = VV_PYDIGIT0_N;
+    while (lo < hi) { size_t m = (lo + hi) / 2; if (c > VV_PYDIGIT0[m] + 9) lo = m + 1; else hi = m; }
+    return lo < VV_PYDIGIT0_N && c >= VV_PYDIGIT0[lo] ? (int)(c - VV_PYDIGIT0[lo]) : -1;
 }
-// "Speaker N: text" lines (case-insensitive), as _parse_script: ids shifted to start at 0 when the smallest is above 0.
+inline std::vector<uint32_t> strip(const std::vector<uint32_t>& c, size_t a, size_t b) {
+    while (a < b && py_space(c[a])) ++a; while (b > a && py_space(c[b - 1])) --b; return std::vector<uint32_t>(c.begin() + a, c.begin() + b);
+}
+inline std::string to_utf8(const std::vector<uint32_t>& c) { std::string s; for (uint32_t x : c) utf8_append(s, x); return s; }
+// The script's lines as VibeVoiceProcessor._parse_script reads them: script.strip().split("\n"), each line stripped and
+// matched against ^Speaker\s+(\d+)\s*:\s*(.*)$ ignoring case; the text is " " + the rest, stripped. A line that does not
+// match is skipped, as there (it logs a warning). Ids are shifted to start at 0 when the smallest is above 0.
 inline std::vector<Line> parse_script(const std::string& script) {
-    std::vector<Line> out; std::stringstream ss(strip(script)); std::string raw; int mn = INT32_MAX;
-    while (std::getline(ss, raw, '\n')) {
-        std::string l = strip(raw); if (l.empty()) continue;
-        if (l.size() < 8) continue; std::string head = l.substr(0, 7); for (auto& ch : head) ch = (char)tolower((unsigned char)ch);
-        if (head != "speaker") continue; size_t i = 7, s0 = i;
-        while (i < l.size() && isspace((unsigned char)l[i])) ++i; if (i == s0) continue;
-        size_t d0 = i; while (i < l.size() && isdigit((unsigned char)l[i])) ++i; if (i == d0) continue;
-        int id = std::stoi(l.substr(d0, i - d0));
-        while (i < l.size() && isspace((unsigned char)l[i])) ++i; if (i >= l.size() || l[i] != ':') continue; ++i;
-        out.push_back({id, " " + strip(l.substr(i))}); if (id < mn) mn = id;
+    const std::vector<uint32_t> all = utf8_decode(script); const std::vector<uint32_t> c = strip(all, 0, all.size());
+    std::vector<Line> out; long long mn = INT64_MAX;
+    // ignoring case as Python's re does for text: the long s (U+017F) is an s, the Kelvin sign (U+212A) a k
+    auto fold = [](uint32_t x) -> uint32_t { if (x >= 'A' && x <= 'Z') return x + 32; if (x == 0x17F) return 's'; if (x == 0x212A) return 'k'; return x; };
+    static const char* WORD = "speaker";
+    for (size_t a = 0; a <= c.size();) {
+        size_t b = a; while (b < c.size() && c[b] != '\n') ++b;
+        const std::vector<uint32_t> l = strip(c, a, b); a = b + 1;
+        if (l.size() < 8) continue;
+        bool ok = true; for (int k = 0; k < 7; ++k) ok = ok && fold(l[k]) == (uint32_t)WORD[k];
+        if (!ok) continue;
+        size_t i = 7, s0 = i; while (i < l.size() && py_space(l[i])) ++i; if (i == s0) continue;
+        size_t d0 = i; long long id = 0; while (i < l.size() && py_digit(l[i]) >= 0) { if (i - d0 >= 18) throw std::runtime_error("vv_text: a speaker number in the script is too long"); id = id * 10 + py_digit(l[i]); ++i; }
+        if (i == d0) continue;
+        while (i < l.size() && py_space(l[i])) ++i; if (i >= l.size() || l[i] != ':') continue; ++i;
+        out.push_back({id, " " + to_utf8(strip(l, i, l.size()))}); if (id < mn) mn = id;
     }
     if (out.empty()) throw std::runtime_error("vv_text: no 'Speaker N: text' lines in the script");
     if (mn > 0) for (auto& x : out) x.speaker -= 1;
@@ -232,7 +261,7 @@ inline Prompt build_prompt(const Tokenizer& tk, const std::string& script, const
     Prompt p; p.lines = parse_script(script);
     auto add = [&](const std::vector<int>& t, bool m) { p.ids.insert(p.ids.end(), t.begin(), t.end()); p.speech_mask.insert(p.speech_mask.end(), t.size(), m ? 1 : 0); };
     add(tk.encode(" Transform the text provided by various speakers into speech output, utilizing the distinct voice of each respective speaker.\n"), false);
-    std::vector<int> seen; for (auto& l : p.lines) { bool f = false; for (int s : seen) f |= s == l.speaker; if (!f) seen.push_back(l.speaker); }
+    std::vector<long long> seen; for (auto& l : p.lines) { bool f = false; for (long long s : seen) f |= s == l.speaker; if (!f) seen.push_back(l.speaker); }
     p.n_speakers = (int)seen.size();
     const size_t nv = voice_frames.size() < seen.size() ? voice_frames.size() : seen.size();   // voice_samples[:len(all_speakers)]
     if (nv) {
