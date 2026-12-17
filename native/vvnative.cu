@@ -1,17 +1,162 @@
 // SPDX-License-Identifier: MIT
 // vvnative: native pieces of the VibeVoice-turbo decode step, loaded into the Python process (ctypes) and run on
-// PyTorch's own CUDA context and memory. Every pointer is a device pointer owned by a torch tensor; nothing is copied
-// or kept. Chunk N0: one function, to prove the toolchain and the calling convention.
+// PyTorch's own CUDA context and memory. Weight, cache, input and output pointers are device pointers owned by torch
+// tensors; the library copies none of them and keeps only its own small scratch buffers.
+//   N0  vvn_linear_bf16: one linear layer (toolchain proof).
+//   N1  vvn_lm_*: the Qwen2 language model's decode step for one new token per row, positive rows then negative rows,
+//       reading and writing the key/value slabs of vv_fast.SlabCache in place.
+// Rounding follows torch's bf16 path where it is cheap to (norm, bias, RoPE, residual, MLP); attention runs in fp32.
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <vector>
 
+typedef __nv_bfloat16 bf16;
 static cublasHandle_t g_blas = nullptr;
+static inline __device__ float b2f(bf16 v) { return __bfloat162float(v); }
+static inline __device__ bf16 f2b(float v) { return __float2bfloat16(v); }
+static inline __device__ float rnd(float v) { return __bfloat162float(__float2bfloat16(v)); }   // round to bf16, as torch does after each bf16 op
 
-__global__ void vvn_add_bias_bf16(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias, int total, int n) {
+__global__ void vvn_add_bias_bf16(bf16* __restrict__ y, const bf16* __restrict__ bias, int total, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total) y[i] = __float2bfloat16(__bfloat162float(y[i]) + __bfloat162float(bias[i % n]));
+    if (i < total) y[i] = f2b(b2f(y[i]) + b2f(bias[i % n]));
 }
+
+// Qwen2RMSNorm: fp32 norm, rounded to bf16, times the bf16 weight. One block per row.
+__global__ void k_rmsnorm(const bf16* __restrict__ in, const bf16* __restrict__ w, bf16* __restrict__ out, int H, float eps) {
+    __shared__ float sh[256];
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const bf16* x = in + (size_t)r * H;
+    float s = 0.f;
+    for (int i = tid; i < H; i += 256) { float v = b2f(x[i]); s += v * v; }
+    sh[tid] = s; __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] += sh[tid + o]; __syncthreads(); }
+    const float inv = rsqrtf(sh[0] / (float)H + eps);
+    bf16* y = out + (size_t)r * H;
+    for (int i = tid; i < H; i += 256) y[i] = f2b(b2f(w[i]) * rnd(b2f(x[i]) * inv));
+}
+
+// After the q, k, v GEMMs (fp32): add the biases, apply RoPE to q and k, write k and v into the slabs at index n of
+// each row's side, leave the rotated q in fp32 (holding bf16-rounded values). Rows [0, B) are positive, [B, 2B) negative.
+__global__ void k_qkv_post(const float* __restrict__ fq, const float* __restrict__ fk, const float* __restrict__ fv,
+                           const bf16* __restrict__ bq, const bf16* __restrict__ bk, const bf16* __restrict__ bv,
+                           const bf16* __restrict__ cosP, const bf16* __restrict__ sinP, const bf16* __restrict__ cosN, const bf16* __restrict__ sinN,
+                           bf16* __restrict__ kP, bf16* __restrict__ vP, bf16* __restrict__ kN, bf16* __restrict__ vN,
+                           float* __restrict__ qf, int B, int H, int KV, int D, int Hkv, int capP, int capN, int nP, int nN) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int R = 2 * B;
+    if (idx >= R * H) return;
+    const int r = idx / H, e = idx % H, d = e % D, half = D / 2;
+    const bool neg = r >= B;
+    const bf16* cs = neg ? cosN : cosP; const bf16* sn = neg ? sinN : sinP;
+    const float c = b2f(cs[d]), s = b2f(sn[d]);
+    const int ep = d < half ? e + half : e - half;      // rotate_half: (-x2, x1)
+    {
+        float a = rnd(fq[(size_t)r * H + e] + (bq ? b2f(bq[e]) : 0.f));
+        float p = rnd(fq[(size_t)r * H + ep] + (bq ? b2f(bq[ep]) : 0.f));
+        float rot = d < half ? -p : p;
+        qf[(size_t)r * H + e] = rnd(rnd(a * c) + rnd(rot * s));
+    }
+    if (e < KV) {
+        const int hk = e / D, b = neg ? r - B : r, cap = neg ? capN : capP, n = neg ? nN : nP;
+        const size_t off = ((size_t)(b * Hkv + hk) * cap + n) * D + d;
+        float a = rnd(fk[(size_t)r * KV + e] + (bk ? b2f(bk[e]) : 0.f));
+        float p = rnd(fk[(size_t)r * KV + ep] + (bk ? b2f(bk[ep]) : 0.f));
+        float rot = d < half ? -p : p;
+        (neg ? kN : kP)[off] = f2b(rnd(a * c) + rnd(rot * s));
+        (neg ? vN : vP)[off] = f2b(fv[(size_t)r * KV + e] + (bv ? b2f(bv[e]) : 0.f));
+    }
+}
+
+// scores[rh, j] = scale * q[rh] . k[side row, kv head, j]; one thread per (row-head, key). Lmax = keys of the longer side.
+__global__ void k_attn_scores(const float* __restrict__ qf, const bf16* __restrict__ kP, const bf16* __restrict__ kN, float* __restrict__ sc,
+                              int B, int H, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax, float scale) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int RH = 2 * B * Hq;
+    if (idx >= (size_t)RH * Lmax) return;
+    const int rh = (int)(idx / Lmax), j = (int)(idx % Lmax);
+    const int r = rh / Hq, hq = rh % Hq, hk = hq / (Hq / Hkv);
+    const bool neg = r >= B;
+    if (j >= (neg ? LN : LP)) return;
+    const int b = neg ? r - B : r, cap = neg ? capN : capP;
+    const bf16* k = (neg ? kN : kP) + ((size_t)(b * Hkv + hk) * cap + j) * D;
+    const float* q = qf + (size_t)r * H + (size_t)hq * D;
+    float acc = 0.f;
+    for (int d = 0; d < D; ++d) acc = fmaf(q[d], b2f(k[d]), acc);
+    sc[idx] = acc * scale;
+}
+
+// softmax over each row-head's keys, in place. One block per row-head.
+__global__ void k_attn_softmax(float* __restrict__ sc, int B, int Hq, int LP, int LN, int Lmax) {
+    __shared__ float sh[256];
+    const int rh = blockIdx.x, tid = threadIdx.x;
+    const int L = (rh / Hq) >= B ? LN : LP;
+    float* s = sc + (size_t)rh * Lmax;
+    float m = -INFINITY;
+    for (int j = tid; j < L; j += 256) m = fmaxf(m, s[j]);
+    sh[tid] = m; __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] = fmaxf(sh[tid], sh[tid + o]); __syncthreads(); }
+    m = sh[0]; __syncthreads();
+    float t = 0.f;
+    for (int j = tid; j < L; j += 256) { float e = expf(s[j] - m); s[j] = e; t += e; }
+    sh[tid] = t; __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] += sh[tid + o]; __syncthreads(); }
+    const float inv = 1.f / sh[0];
+    for (int j = tid; j < L; j += 256) s[j] *= inv;
+}
+
+// out[r, hq*D + d] = sum_j p[rh, j] * v[side row, kv head, j, d]; one thread per (row-head, d).
+__global__ void k_attn_out(const float* __restrict__ sc, const bf16* __restrict__ vP, const bf16* __restrict__ vN, bf16* __restrict__ out,
+                           int B, int H, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int RH = 2 * B * Hq;
+    if (idx >= RH * D) return;
+    const int rh = idx / D, d = idx % D;
+    const int r = rh / Hq, hq = rh % Hq, hk = hq / (Hq / Hkv);
+    const bool neg = r >= B;
+    const int L = neg ? LN : LP, b = neg ? r - B : r, cap = neg ? capN : capP;
+    const bf16* v = (neg ? vN : vP) + (size_t)(b * Hkv + hk) * cap * D + d;
+    const float* p = sc + (size_t)rh * Lmax;
+    float acc = 0.f;
+    for (int j = 0; j < L; ++j) acc = fmaf(p[j], b2f(v[(size_t)j * D]), acc);
+    out[(size_t)r * H + (size_t)hq * D + d] = f2b(acc);
+}
+
+// h = h + round(f): the residual add after o_proj and down_proj (both without a bias in Qwen2).
+__global__ void k_resid(bf16* __restrict__ h, const float* __restrict__ f, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) h[i] = f2b(b2f(h[i]) + rnd(f[i]));
+}
+
+// act = silu(gate) * up, with torch's rounding after each op.
+__global__ void k_silu_mul(const float* __restrict__ fg, const float* __restrict__ fu, bf16* __restrict__ act, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float g = rnd(fg[i]);
+    act[i] = f2b(rnd(g / (1.f + expf(-g))) * rnd(fu[i]));
+}
+
+struct Layer { const bf16 *ln1, *wq, *bq, *wk, *bk, *wv, *bv, *wo, *ln2, *wg, *wu, *wd; };
+struct LM {
+    int L = 0, H = 0, Hq = 0, Hkv = 0, D = 0, I = 0, KV = 0, maxR = 0, tab = 0;
+    float eps = 1e-6f, scale = 1.f;
+    std::vector<Layer> layers;
+    const bf16 *normw = nullptr, *cosT = nullptr, *sinT = nullptr;
+    bf16 *h = nullptr, *x = nullptr, *act = nullptr, *att = nullptr;
+    float *fq = nullptr, *fk = nullptr, *fv = nullptr, *fo = nullptr, *fg = nullptr, *fu = nullptr, *qf = nullptr, *sc = nullptr;
+    size_t sc_cap = 0;
+};
+static LM g_lm;
+
+static cublasStatus_t gemm_f32(const bf16* x, const bf16* W, float* y, int T, int N, int K) {
+    const float alpha = 1.0f, beta = 0.0f;   // column-major view: Y[N, T] = W[K, N]^T @ X[K, T]
+    return cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &alpha, W, CUDA_R_16BF, K, x, CUDA_R_16BF, K,
+                        &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
+#define GRID(n) (unsigned)(((size_t)(n) + 255) / 256), 256
+#define BL(call) do { cublasStatus_t st_ = (call); if (st_ != CUBLAS_STATUS_SUCCESS) return 2000 + (int)st_; } while (0)
+#define CU(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) return 1000 + (int)e_; } while (0)
 
 extern "C" {
 
@@ -24,21 +169,91 @@ int vvn_init() {
 }
 
 // y[T, N] = x[T, K] @ W[N, K]^T (+ bias[N]); all bf16, row-major (torch layout), fp32 accumulation. bias may be null.
-// Runs on the default stream, where torch queues its own work unless told otherwise. Returns 0, or a cuBLAS status,
-// or -1 before vvn_init, or 1000 + a CUDA error from the bias kernel's launch.
-int vvn_linear_bf16(const __nv_bfloat16* x, const __nv_bfloat16* W, const __nv_bfloat16* bias, __nv_bfloat16* y, int T, int N, int K) {
+int vvn_linear_bf16(const bf16* x, const bf16* W, const bf16* bias, bf16* y, int T, int N, int K) {
     if (!g_blas) return -1;
     const float alpha = 1.0f, beta = 0.0f;
-    // column-major view of the same memory: Y[N, T] = W[K, N]^T @ X[K, T]
     cublasStatus_t st = cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &alpha, W, CUDA_R_16BF, K, x, CUDA_R_16BF, K,
                                      &beta, y, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
     if (bias) {
         int total = T * N;
-        vvn_add_bias_bf16<<<(total + 255) / 256, 256>>>(y, bias, total, N);
+        vvn_add_bias_bf16<<<GRID(total)>>>(y, bias, total, N);
         cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) return 1000 + (int)e;
     }
+    return 0;
+}
+
+// The language model: sizes and scratch. max_rows = positive + negative rows of one call.
+int vvn_lm_create(int n_layers, int hidden, int n_heads, int n_kv_heads, int inter, float eps, int max_rows) {
+    if (!g_blas) return -1;
+    LM& m = g_lm;
+    if (m.L) return -2;   // one model per process
+    if (hidden % n_heads || n_heads % n_kv_heads || (hidden / n_heads) % 2) return -3;
+    m.L = n_layers; m.H = hidden; m.Hq = n_heads; m.Hkv = n_kv_heads; m.D = hidden / n_heads; m.I = inter; m.KV = n_kv_heads * m.D;
+    m.eps = eps; m.scale = 1.f / sqrtf((float)m.D); m.maxR = max_rows; m.layers.resize(n_layers);
+    const size_t R = max_rows;
+    CU(cudaMalloc(&m.h, R * hidden * sizeof(bf16))); CU(cudaMalloc(&m.x, R * hidden * sizeof(bf16)));
+    CU(cudaMalloc(&m.att, R * hidden * sizeof(bf16))); CU(cudaMalloc(&m.act, R * inter * sizeof(bf16)));
+    CU(cudaMalloc(&m.fq, R * hidden * sizeof(float))); CU(cudaMalloc(&m.qf, R * hidden * sizeof(float))); CU(cudaMalloc(&m.fo, R * hidden * sizeof(float)));
+    CU(cudaMalloc(&m.fk, R * m.KV * sizeof(float))); CU(cudaMalloc(&m.fv, R * m.KV * sizeof(float)));
+    CU(cudaMalloc(&m.fg, R * inter * sizeof(float))); CU(cudaMalloc(&m.fu, R * inter * sizeof(float)));
+    return 0;
+}
+
+int vvn_lm_set_layer(int i, const bf16* ln1, const bf16* wq, const bf16* bq, const bf16* wk, const bf16* bk, const bf16* wv, const bf16* bv,
+                     const bf16* wo, const bf16* ln2, const bf16* wg, const bf16* wu, const bf16* wd) {
+    if (i < 0 || i >= g_lm.L) return -3;
+    g_lm.layers[i] = Layer{ln1, wq, bq, wk, bk, wv, bv, wo, ln2, wg, wu, wd};
+    return 0;
+}
+
+// The final norm's weight and the RoPE tables cos/sin[tab_len, D] (bf16, as lm.rotary_emb returns them for positions 0..tab_len-1).
+int vvn_lm_set_final(const bf16* normw, const bf16* cosT, const bf16* sinT, int tab_len) {
+    g_lm.normw = normw; g_lm.cosT = cosT; g_lm.sinT = sinT; g_lm.tab = tab_len;
+    return 0;
+}
+
+// One decode step. embP, embN: [B, H] bf16, the new token's input embedding per row and side. out: [2B, H] bf16 (positive rows
+// first), the final-norm hidden states. kptr, vptr: 2 * L device pointers, layer i's positive slab at [2i], negative at [2i+1],
+// each [B, Hkv, cap, D] bf16. cap, n, pos: per side (0 positive, 1 negative): slab capacity, keys already in the slab, and
+// the new token's position. The step writes the new key/value at index n; the caller then counts it.
+int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* const* kptr, void* const* vptr,
+                const int* cap, const int* n, const int* pos) {
+    LM& m = g_lm;
+    if (!m.L || !m.normw) return -1;
+    const int R = 2 * B, H = m.H, D = m.D, KV = m.KV, I = m.I;
+    if (R > m.maxR || n[0] >= cap[0] || n[1] >= cap[1] || pos[0] >= m.tab || pos[1] >= m.tab || pos[0] < 0 || pos[1] < 0) return -4;
+    const int LP = n[0] + 1, LN = n[1] + 1, Lmax = LP > LN ? LP : LN;
+    const size_t need = (size_t)R * m.Hq * Lmax;
+    if (need > m.sc_cap) {
+        if (m.sc) CU(cudaFree(m.sc));
+        m.sc = nullptr; m.sc_cap = 0;
+        const size_t want = need * 2;
+        CU(cudaMalloc(&m.sc, want * sizeof(float))); m.sc_cap = want;
+    }
+    CU(cudaMemcpyAsync(m.h, embP, (size_t)B * H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    CU(cudaMemcpyAsync(m.h + (size_t)B * H, embN, (size_t)B * H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    const bf16 *cP = m.cosT + (size_t)pos[0] * D, *sP = m.sinT + (size_t)pos[0] * D, *cN = m.cosT + (size_t)pos[1] * D, *sN = m.sinT + (size_t)pos[1] * D;
+    for (int i = 0; i < m.L; ++i) {
+        const Layer& l = m.layers[i];
+        bf16 *kP = (bf16*)kptr[2 * i], *kN = (bf16*)kptr[2 * i + 1], *vP = (bf16*)vptr[2 * i], *vN = (bf16*)vptr[2 * i + 1];
+        k_rmsnorm<<<R, 256>>>(m.h, l.ln1, m.x, H, m.eps);
+        BL(gemm_f32(m.x, l.wq, m.fq, R, H, H)); BL(gemm_f32(m.x, l.wk, m.fk, R, KV, H)); BL(gemm_f32(m.x, l.wv, m.fv, R, KV, H));
+        k_qkv_post<<<GRID((size_t)R * H)>>>(m.fq, m.fk, m.fv, l.bq, l.bk, l.bv, cP, sP, cN, sN, kP, vP, kN, vN, m.qf, B, H, KV, D, m.Hkv, cap[0], cap[1], n[0], n[1]);
+        k_attn_scores<<<GRID(need)>>>(m.qf, kP, kN, m.sc, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax, m.scale);
+        k_attn_softmax<<<R * m.Hq, 256>>>(m.sc, B, m.Hq, LP, LN, Lmax);
+        k_attn_out<<<GRID((size_t)R * H)>>>(m.sc, vP, vN, m.att, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax);
+        BL(gemm_f32(m.att, l.wo, m.fo, R, H, H));
+        k_resid<<<GRID((size_t)R * H)>>>(m.h, m.fo, R * H);
+        k_rmsnorm<<<R, 256>>>(m.h, l.ln2, m.x, H, m.eps);
+        BL(gemm_f32(m.x, l.wg, m.fg, R, I, H)); BL(gemm_f32(m.x, l.wu, m.fu, R, I, H));
+        k_silu_mul<<<GRID((size_t)R * I)>>>(m.fg, m.fu, m.act, R * I);
+        BL(gemm_f32(m.act, l.wd, m.fo, R, H, I));
+        k_resid<<<GRID((size_t)R * H)>>>(m.h, m.fo, R * H);
+    }
+    k_rmsnorm<<<R, 256>>>(m.h, m.normw, out, H, m.eps);
+    CU(cudaGetLastError());
     return 0;
 }
 
