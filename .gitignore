@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+native/libvvnative.so
+native/n0_result.json
