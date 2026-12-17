@@ -244,7 +244,7 @@ void dump_dev(const std::string& dir, const std::string& name, const void* dev, 
 // ---- the engine: everything that is set up once (load), and one render per call. A render keeps nothing on the GPU of its
 // own: its buffers are the engine's, grown when a job needs more, and every piece of per-take state is reset at its start.
 struct Engine {
-    static constexpr int HOP = 3200, MAXR = 64, TAB = 16384, CH = 8;
+    static constexpr int HOP = 3200, MAXR = 256, TAB = 16384, CH = 8;   // MAXR: prompt tokens per prefill call
     bool quiet = false, resident = false; double load_s = 0; long renders = 0;
     vvt::Tokenizer tk; Weights W;
     int H = 0, NL = 0, NH = 0, NKV = 0, NI = 0, D = 0, VAE = 0, SEM = 0, head_layers = 0, train_steps = 0, NV = 0, i_start = 0;

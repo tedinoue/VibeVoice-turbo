@@ -59,7 +59,7 @@ def _table(model, n):
     return cos[0].contiguous(), sin[0].contiguous()
 
 
-def bind(model, max_rows=64, table=16384):
+def bind(model, max_rows=256, table=16384):
     lib = _lib(); lm = model.model.language_model; cfg = lm.config
     if _S["model"] is not None:
         if _S["model"] is model: return

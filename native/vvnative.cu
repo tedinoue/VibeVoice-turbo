@@ -17,6 +17,7 @@
 #include <curand_kernel.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 #include "turboc/vv_loop.hpp"
 
@@ -115,21 +116,33 @@ __global__ void k_attn_softmax(float* __restrict__ sc, int B, int Hq, int LP, in
     for (int j = tid; j < L; j += 256) s[j] *= inv;
 }
 
-// out[r, hq*D + d] = sum_j p[rh, j] * v[side row, kv head, j, d]; one thread per (row-head, d).
-__global__ void k_attn_out(const float* __restrict__ sc, const bf16* __restrict__ vP, const bf16* __restrict__ vN, bf16* __restrict__ out,
-                           int B, int H, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax, int s0P, int s0N) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+// The weighted sum out[r, hq*D + d] = sum_j p[rh, j] * v[side row, kv head, j, d] in two kernels, so that a long cache is
+// summed by many threads: partial sums over chunks of ACH keys, one thread per (row-head, chunk, d), then the chunks added up.
+#define ACH 256
+__global__ void k_attn_part(const float* __restrict__ sc, const bf16* __restrict__ vP, const bf16* __restrict__ vN, float* __restrict__ part,
+                            int B, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax, int s0P, int s0N, int nC) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int RH = 2 * B * Hq;
-    if (idx >= RH * D) return;
-    const int rh = idx / D, d = idx % D;
+    if (idx >= (size_t)RH * nC * D) return;
+    const int d = (int)(idx % D), c = (int)((idx / D) % nC), rh = (int)(idx / ((size_t)D * nC));
     const int r = rh / Hq, hq = rh % Hq, hk = hq / (Hq / Hkv);
     const bool neg = r >= B;
-    const int L = neg ? LN : LP, b = neg ? r - B : r, cap = neg ? capN : capP;
+    const int L = neg ? LN : LP, s0 = neg ? s0N : s0P, b = neg ? r - B : r, cap = neg ? capN : capP;
+    const int j0 = max(s0, c * ACH), j1 = min(L, (c + 1) * ACH);
     const bf16* v = (neg ? vN : vP) + (size_t)(b * Hkv + hk) * cap * D + d;
     const float* p = sc + (size_t)rh * Lmax;
     float acc = 0.f;
-    for (int j = neg ? s0N : s0P; j < L; ++j) acc = fmaf(p[j], b2f(v[(size_t)j * D]), acc);
-    out[(size_t)r * H + (size_t)hq * D + d] = f2b(acc);
+    for (int j = j0; j < j1; ++j) acc = fmaf(p[j], b2f(v[(size_t)j * D]), acc);
+    part[idx] = acc;
+}
+__global__ void k_attn_fin(const float* __restrict__ part, bf16* __restrict__ out, int RH, int nC, int D) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= RH * D) return;
+    const int rh = idx / D, d = idx % D;
+    const float* q = part + ((size_t)rh * nC) * D + d;
+    float acc = 0.f;
+    for (int c = 0; c < nC; ++c) acc += q[(size_t)c * D];
+    out[idx] = f2b(acc);   // rh * D + d is r * H + hq * D + d
 }
 
 // h = h + round(f): the residual add after o_proj and down_proj (both without a bias in Qwen2).
@@ -151,17 +164,18 @@ __global__ void k_silu_mul(const float* __restrict__ fg, const float* __restrict
 __global__ void k_qkv_seq(const float* __restrict__ fq, const float* __restrict__ fk, const float* __restrict__ fv,
                           const bf16* __restrict__ bq, const bf16* __restrict__ bk, const bf16* __restrict__ bv,
                           const bf16* __restrict__ cosT, const bf16* __restrict__ sinT, bf16* __restrict__ kS, bf16* __restrict__ vS,
-                          float* __restrict__ qf, int T, int H, int KV, int D, int Hkv, int cap, int n, int pos0) {
+                          bf16* __restrict__ qb, int T, int H, int KV, int D, int Hkv, int G, int cap, int n, int pos0) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= T * H) return;
     const int r = idx / H, e = idx % H, d = e % D, half = D / 2;
     const float c = b2f(cosT[(size_t)(pos0 + r) * D + d]), s = b2f(sinT[(size_t)(pos0 + r) * D + d]);
     const int ep = d < half ? e + half : e - half;
-    {
+    {   // the rotated q, packed for the GEMM: [kv head][token * G + head within the group][D] (bf16 holds it exactly: torch's q is bf16)
         float a = rnd(fq[(size_t)r * H + e] + (bq ? b2f(bq[e]) : 0.f));
         float p = rnd(fq[(size_t)r * H + ep] + (bq ? b2f(bq[ep]) : 0.f));
         float rot = d < half ? -p : p;
-        qf[(size_t)r * H + e] = rnd(rnd(a * c) + rnd(rot * s));
+        const int hq = e / D, hk = hq / G, g = hq % G;
+        qb[(((size_t)hk * T + r) * G + g) * D + d] = f2b(rnd(a * c) + rnd(rot * s));
     }
     if (e < KV) {
         const int hk = e / D;
@@ -173,45 +187,38 @@ __global__ void k_qkv_seq(const float* __restrict__ fq, const float* __restrict_
         vS[off] = f2b(fv[(size_t)r * KV + e] + (bv ? b2f(bv[e]) : 0.f));
     }
 }
-// scores[(t, hq), j] for j <= n + t; one thread per (token-head, key).
-__global__ void k_scores_seq(const float* __restrict__ qf, const bf16* __restrict__ kS, float* __restrict__ sc,
-                             int T, int H, int D, int Hq, int Hkv, int cap, int n, int Lmax, float scale) {
-    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (size_t)T * Hq * Lmax) return;
-    const int th = (int)(idx / Lmax), j = (int)(idx % Lmax), t = th / Hq, hq = th % Hq, hk = hq / (Hq / Hkv);
-    if (j > n + t) return;
-    const bf16* k = kS + ((size_t)hk * cap + j) * D;
-    const float* q = qf + (size_t)t * H + (size_t)hq * D;
-    float acc = 0.f;
-    for (int d = 0; d < D; ++d) acc = fmaf(q[d], b2f(k[d]), acc);
-    sc[idx] = acc * scale;
-}
-__global__ void k_softmax_seq(float* __restrict__ sc, int Hq, int n, int Lmax) {
+// One row (kv head, token t, head g) of the scores [rows][Lmax] (fp32, unscaled): softmax over the keys j <= n + t of
+// scale * score, in place and in fp32 (torch rounds its attention weights to bf16 here; measured 12-17, keeping them fp32
+// is as close or closer to float32 at the position the loop reads, for 0.1 s on a 3,149-token prompt), zeros beyond.
+__global__ void k_soft_seq(float* sc, int T, int G, int n, int Lmax, float scale) {
     __shared__ float sh[256];
-    const int th = blockIdx.x, tid = threadIdx.x, L = n + th / Hq + 1;
-    float* s = sc + (size_t)th * Lmax;
+    const int rr = blockIdx.x, tid = threadIdx.x, t = (rr / G) % T, L = n + t + 1;
+    float* s = sc + (size_t)rr * Lmax;
     float m = -INFINITY;
-    for (int j = tid; j < L; j += 256) m = fmaxf(m, s[j]);
+    for (int j = tid; j < L; j += 256) m = fmaxf(m, s[j] * scale);
     sh[tid] = m; __syncthreads();
     for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] = fmaxf(sh[tid], sh[tid + o]); __syncthreads(); }
     m = sh[0]; __syncthreads();
-    float t = 0.f;
-    for (int j = tid; j < L; j += 256) { float e = expf(s[j] - m); s[j] = e; t += e; }
-    sh[tid] = t; __syncthreads();
+    float tot = 0.f;
+    for (int j = tid; j < L; j += 256) tot += expf(s[j] * scale - m);
+    sh[tid] = tot; __syncthreads();
     for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] += sh[tid + o]; __syncthreads(); }
     const float inv = 1.f / sh[0];
-    for (int j = tid; j < L; j += 256) s[j] *= inv;
+    for (int j = tid; j < Lmax; j += 256) s[j] = j < L ? expf(s[j] * scale - m) * inv : 0.f;
 }
-__global__ void k_attn_out_seq(const float* __restrict__ sc, const bf16* __restrict__ vS, bf16* __restrict__ out,
-                               int T, int H, int D, int Hq, int Hkv, int cap, int n, int Lmax) {
+// The values of the keys 0 .. Lmax - 1 of every KV head, widened to fp32 (exact): vf [Hkv][Lmax][D] from the slab [Hkv][cap][D].
+__global__ void k_widen(const bf16* __restrict__ vS, float* __restrict__ vf, int Hkv, int cap, int Lmax, int D) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)Hkv * Lmax * D) return;
+    const int hk = (int)(idx / ((size_t)Lmax * D)); const size_t rest = idx % ((size_t)Lmax * D);
+    vf[idx] = b2f(vS[(size_t)hk * cap * D + rest]);
+}
+// The GEMM's output [kv head][token * G + g][D] (fp32) back to the hidden layout [token][head * D + d], rounded to bf16.
+__global__ void k_att_pack(const float* __restrict__ fo2, bf16* __restrict__ att, int T, int H, int D, int G) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= T * Hq * D) return;
-    const int th = idx / D, d = idx % D, t = th / Hq, hq = th % Hq, hk = hq / (Hq / Hkv), L = n + t + 1;
-    const bf16* v = vS + (size_t)hk * cap * D + d;
-    const float* p = sc + (size_t)th * Lmax;
-    float acc = 0.f;
-    for (int j = 0; j < L; ++j) acc = fmaf(p[j], b2f(v[(size_t)j * D]), acc);
-    out[(size_t)t * H + (size_t)hq * D + d] = f2b(acc);
+    if (idx >= T * H) return;
+    const int t = idx / H, e = idx % H, d = e % D, hq = e / D, hk = hq / G, g = hq % G;
+    att[idx] = f2b(fo2[(((size_t)hk * T + t) * G + g) * D + d]);
 }
 
 // ---- N2 kernels: the diffusion head (VibeVoiceDiffusionHead) ----
@@ -383,8 +390,9 @@ struct LM {
     std::vector<Layer> layers;
     const bf16 *normw = nullptr, *cosT = nullptr, *sinT = nullptr;
     bf16 *h = nullptr, *x = nullptr, *act = nullptr, *att = nullptr;
-    float *fq = nullptr, *fk = nullptr, *fv = nullptr, *fo = nullptr, *fg = nullptr, *fu = nullptr, *qf = nullptr, *sc = nullptr;
-    size_t sc_cap = 0;
+    float *fq = nullptr, *fk = nullptr, *fv = nullptr, *fo = nullptr, *fg = nullptr, *fu = nullptr, *qf = nullptr, *sc = nullptr, *part = nullptr, *fo2 = nullptr;
+    bf16* qb = nullptr; float* vf = nullptr;
+    size_t sc_cap = 0, part_cap = 0, vf_cap = 0;
 };
 static LM g_lm;
 
@@ -462,6 +470,7 @@ int vvn_lm_create(int n_layers, int hidden, int n_heads, int n_kv_heads, int int
     CU(cudaMalloc(&m.fq, R * hidden * sizeof(float))); CU(cudaMalloc(&m.qf, R * hidden * sizeof(float))); CU(cudaMalloc(&m.fo, R * hidden * sizeof(float)));
     CU(cudaMalloc(&m.fk, R * m.KV * sizeof(float))); CU(cudaMalloc(&m.fv, R * m.KV * sizeof(float)));
     CU(cudaMalloc(&m.fg, R * inter * sizeof(float))); CU(cudaMalloc(&m.fu, R * inter * sizeof(float)));
+    CU(cudaMalloc(&m.qb, R * hidden * sizeof(bf16))); CU(cudaMalloc(&m.fo2, R * hidden * sizeof(float)));
     return 0;
 }
 
@@ -498,6 +507,13 @@ int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* cons
         const size_t want = need * 2;
         CU(cudaMalloc(&m.sc, want * sizeof(float))); m.sc_cap = want;
     }
+    const int nC = (Lmax + ACH - 1) / ACH;
+    const size_t need_part = (size_t)R * m.Hq * nC * D;
+    if (need_part > m.part_cap) {
+        if (m.part) CU(cudaFree(m.part));
+        m.part = nullptr; m.part_cap = 0;
+        CU(cudaMalloc(&m.part, need_part * 2 * sizeof(float))); m.part_cap = need_part * 2;
+    }
     CU(cudaMemcpyAsync(m.h, embP, (size_t)B * H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
     CU(cudaMemcpyAsync(m.h + (size_t)B * H, embN, (size_t)B * H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
     const bf16 *cP = m.cosT + (size_t)pos[0] * D, *sP = m.sinT + (size_t)pos[0] * D, *cN = m.cosT + (size_t)pos[1] * D, *sN = m.sinT + (size_t)pos[1] * D;
@@ -509,7 +525,8 @@ int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* cons
         k_qkv_post<<<GRID((size_t)R * H)>>>(m.fq, m.fk, m.fv, l.bq, l.bk, l.bv, cP, sP, cN, sN, kP, vP, kN, vN, m.qf, B, H, KV, D, m.Hkv, cap[0], cap[1], n[0], n[1]);
         k_attn_scores<<<GRID(need)>>>(m.qf, kP, kN, m.sc, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax, m.scale, kstart[0], kstart[1]);
         k_attn_softmax<<<R * m.Hq, 256>>>(m.sc, B, m.Hq, LP, LN, Lmax, kstart[0], kstart[1]);
-        k_attn_out<<<GRID((size_t)R * H)>>>(m.sc, vP, vN, m.att, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax, kstart[0], kstart[1]);
+        k_attn_part<<<GRID((size_t)R * m.Hq * nC * D)>>>(m.sc, vP, vN, m.part, B, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax, kstart[0], kstart[1], nC);
+        k_attn_fin<<<GRID((size_t)R * H)>>>(m.part, m.att, R * m.Hq, nC, D);
         BL(gemm_f32(m.att, l.wo, m.fo, R, H, H));
         k_resid<<<GRID((size_t)R * H)>>>(m.h, m.fo, R * H);
         k_rmsnorm<<<R, 256>>>(m.h, l.ln2, m.x, H, m.eps);
@@ -532,12 +549,18 @@ int vvn_lm_tokens(const bf16* emb, bf16* out, int T, void* const* kptr, void* co
     if (!m.L || !m.normw) return -1;
     const int H = m.H, D = m.D, KV = m.KV, I = m.I;
     if (T < 1 || T > m.maxR || n < 0 || n + T > cap || pos0 < 0 || pos0 + T > m.tab) return -4;
-    const int Lmax = n + T;
+    const int Lmax = n + T, G = m.Hq / m.Hkv;
     const size_t need = (size_t)T * m.Hq * Lmax;
     if (need > m.sc_cap) {
         if (m.sc) CU(cudaFree(m.sc));
         m.sc = nullptr; m.sc_cap = 0;
         CU(cudaMalloc(&m.sc, need * sizeof(float))); m.sc_cap = need;
+    }
+    const size_t need_vf = (size_t)m.Hkv * Lmax * D;
+    if (need_vf > m.vf_cap) {
+        if (m.vf) CU(cudaFree(m.vf));
+        m.vf = nullptr; m.vf_cap = 0;
+        CU(cudaMalloc(&m.vf, need_vf * 2 * sizeof(float))); m.vf_cap = need_vf * 2;
     }
     CU(cudaMemcpyAsync(m.h, emb, (size_t)T * H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
     for (int i = 0; i < m.L; ++i) {
@@ -545,10 +568,20 @@ int vvn_lm_tokens(const bf16* emb, bf16* out, int T, void* const* kptr, void* co
         bf16 *kS = (bf16*)kptr[i], *vS = (bf16*)vptr[i];
         k_rmsnorm<<<T, 256>>>(m.h, l.ln1, m.x, H, m.eps);
         BL(gemm_f32(m.x, l.wq, m.fq, T, H, H)); BL(gemm_f32(m.x, l.wk, m.fk, T, KV, H)); BL(gemm_f32(m.x, l.wv, m.fv, T, KV, H));
-        k_qkv_seq<<<GRID((size_t)T * H)>>>(m.fq, m.fk, m.fv, l.bq, l.bk, l.bv, m.cosT, m.sinT, kS, vS, m.qf, T, H, KV, D, m.Hkv, cap, n, pos0);
-        k_scores_seq<<<GRID(need)>>>(m.qf, kS, m.sc, T, H, D, m.Hq, m.Hkv, cap, n, Lmax, m.scale);
-        k_softmax_seq<<<T * m.Hq, 256>>>(m.sc, m.Hq, n, Lmax);
-        k_attn_out_seq<<<GRID((size_t)T * H)>>>(m.sc, vS, m.att, T, H, D, m.Hq, m.Hkv, cap, n, Lmax);
+        k_qkv_seq<<<GRID((size_t)T * H)>>>(m.fq, m.fk, m.fv, l.bq, l.bk, l.bv, m.cosT, m.sinT, kS, vS, m.qb, T, H, KV, D, m.Hkv, G, cap, n, pos0);
+        // attention by two GEMMs per KV head: scores = queries x keys^T (bf16 in, fp32 out, on the tensor cores), softmax with
+        // each row's causal limit, then probabilities x values in fp32 (the values widened exactly)
+        for (int hk = 0; hk < m.Hkv; ++hk) {
+            const size_t ro = (size_t)hk * T * G;
+            BL(gemm_f32(m.qb + ro * D, kS + (size_t)hk * cap * D, m.sc + ro * Lmax, T * G, Lmax, D));
+        }
+        k_soft_seq<<<T * m.Hq, 256>>>(m.sc, T, G, n, Lmax, m.scale);
+        k_widen<<<GRID(need_vf)>>>(vS, m.vf, m.Hkv, cap, Lmax, D);
+        for (int hk = 0; hk < m.Hkv; ++hk) {   // out [T*G][D] = P [T*G][Lmax] x V [Lmax][D]; column-major view: Y[D, T*G] = V^T[D, Lmax] x P^T[Lmax, T*G]
+            const size_t ro = (size_t)hk * T * G; const float one = 1.0f, zero = 0.0f;
+            BL(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, D, T * G, Lmax, &one, m.vf + (size_t)hk * Lmax * D, D, m.sc + ro * Lmax, Lmax, &zero, m.fo2 + ro * D, D));
+        }
+        k_att_pack<<<GRID((size_t)T * H)>>>(m.fo2, m.att, T, H, D, G);
         BL(gemm_f32(m.att, l.wo, m.fo, T, H, H));
         k_resid<<<GRID((size_t)T * H)>>>(m.h, m.fo, T * H);
         k_rmsnorm<<<T, 256>>>(m.h, l.ln2, m.x, H, m.eps);
