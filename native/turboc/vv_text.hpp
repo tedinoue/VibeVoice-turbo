@@ -247,9 +247,11 @@ inline std::vector<Line> parse_script(const std::string& script) {
         bool ok = true; for (int k = 0; k < 7; ++k) ok = ok && fold(l[k]) == (uint32_t)WORD[k];
         if (!ok) continue;
         size_t i = 7, s0 = i; while (i < l.size() && py_space(l[i])) ++i; if (i == s0) continue;
-        size_t d0 = i; long long id = 0; while (i < l.size() && py_digit(l[i]) >= 0) { if (i - d0 >= 18) throw std::runtime_error("vv_text: a speaker number in the script is too long"); id = id * 10 + py_digit(l[i]); ++i; }
+        size_t d0 = i; long long id = 0; while (i < l.size() && py_digit(l[i]) >= 0) { if (i - d0 < 18) id = id * 10 + py_digit(l[i]); ++i; }
         if (i == d0) continue;
+        const bool too_long = i - d0 > 18;
         while (i < l.size() && py_space(l[i])) ++i; if (i >= l.size() || l[i] != ':') continue; ++i;
+        if (too_long) throw std::runtime_error("vv_text: a speaker number in the script is too long");   // only once the line is known to be a speaker line
         out.push_back({id, " " + to_utf8(strip(l, i, l.size()))}); if (id < mn) mn = id;
     }
     if (out.empty()) throw std::runtime_error("vv_text: no 'Speaker N: text' lines in the script");

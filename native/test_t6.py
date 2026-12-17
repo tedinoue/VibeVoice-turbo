@@ -171,7 +171,7 @@ else:
         ta = np.fromfile(os.path.join(D, "audio.f32"), dtype=np.float32).astype(np.float64); pa, sr = wav16(os.path.join(T6, n + "_py.wav")); m = min(fr * 3200, len(ta), len(pa))
         r.update(audio_s_turboc=len(ta) / 24000, audio_s_python=len(pa) / 24000, audio_common_s=m / 24000, audio_max_abs=float(np.abs(ta[:m] - pa[:m]).max()) if m else None, audio_rel=rel(ta[:m], pa[:m]) if m else None,
                  audio_peak=float(np.abs(pa).max()), python_sr=sr)
-        inv = np.fromfile(os.path.join(D, "inv_freq.f32"), dtype=np.float32); r["inv_freq_differ"] = int((inv != z["inv_freq"]).sum())
+        r["inv_freq_differ"] = int((np.fromfile(os.path.join(D, "inv_freq.f32"), dtype=np.float32) != z["inv_freq"]).sum()) if os.path.exists(os.path.join(D, "inv_freq.f32")) else -1
         r.update(ms_per_step_turboc=run["info"].get("ms_per_step"), ms_per_step_python=ref["ms_per_step"], render_s_per_audio_s_turboc=round(run["info"].get("loop_s", 0) / max(run["info"].get("audio_s", 1e-9), 1e-9), 3),
                  render_s_per_audio_s_python=round(ref["wall_s"] / max(len(pa) / 24000, 1e-9), 3), turboc_total_s=run["info"].get("total_s"), turboc_process_wall_s=run["process_wall_s"], python_render_s=ref["wall_s"])
         # teacher-forced run: every step computed from Python's history, so nothing accumulates

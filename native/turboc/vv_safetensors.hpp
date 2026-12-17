@@ -46,9 +46,9 @@ private:
         if (8 + hlen > (uint64_t)sb.st_size) throw std::runtime_error("vv_safetensors: bad header length in " + path);
         std::string header((const char*)base + 8, hlen); JsonParser p(header); Json j = p.document(); const uint8_t* data = base + 8 + hlen; const size_t dlen = sb.st_size - 8 - hlen;
         if (j.kind != Json::Obj) throw std::runtime_error("vv_safetensors: the header is not a JSON object: " + path);
-        // a whole number in [0, 2^53], the range a JSON number carries exactly
+        // a whole number in [0, 2^53): below 2^53 every whole number is its own double, so none can have been rounded on the way in
         auto whole = [&](const Json& v, const std::string& name) -> uint64_t {
-            if (v.kind != Json::Num || !(v.num >= 0.0) || v.num > 9007199254740992.0 || v.num != (double)(uint64_t)v.num) throw std::runtime_error("vv_safetensors: bad number in the entry for " + name);
+            if (v.kind != Json::Num || !(v.num >= 0.0) || !(v.num < 9007199254740992.0) || v.num != (double)(uint64_t)v.num) throw std::runtime_error("vv_safetensors: bad number in the entry for " + name);
             return (uint64_t)v.num; };
         std::vector<std::pair<uint64_t, uint64_t>> spans;
         for (auto& kv : j.obj) {
