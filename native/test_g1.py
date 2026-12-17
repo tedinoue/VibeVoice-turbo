@@ -30,8 +30,10 @@ def amp(dbfs):
     return 10 ** (dbfs / 20)
 
 
-def synth(base, out):
-    """Synthetic defects built on a real take (float32, 24 kHz). Returns {name: path}."""
+def synth(base, out, fade=False):
+    """Synthetic defects built on a real take (float32, 24 kHz). Returns {name: path}.
+    fade: the 20 s head of the take decays over 0.4 s (100 dB) instead of being cut (a cut into silence is itself an end cliff,
+    which then fires before the defect that follows it: wanted in test_g1, in the way in test_g3a)."""
     rng = np.random.default_rng(1217); files = {}
     h = 480; n = len(base) // h
     lv = np.array([db(base[i * h:(i + 1) * h]) for i in range(n)])
@@ -41,12 +43,13 @@ def synth(base, out):
     tone = lambda s, f, d: (np.sin(2 * np.pi * f * t(s)) * amp(d) * np.sqrt(2)).astype(np.float32)
 
     def put(name, x):
-        p = os.path.join(out, f"syn_{name}.wav"); sf.write(p, np.clip(x, -1, 1).astype(np.float32), SR, subtype="FLOAT"); files[name] = p
+        p = os.path.join(out, f"syn_{'f_' if fade else ''}{name}.wav"); sf.write(p, np.clip(x, -1, 1).astype(np.float32), SR, subtype="FLOAT"); files[name] = p
 
     # a loud stretch (speech) and where it starts, on a 3200-sample boundary
     loud = [i for i in range(50, n - 100) if (lv[i - 5:i + 8] > -35).all()]
     s_at = (loud[len(loud) // 2] * h // 3200) * 3200 if loud else None
     head = base[: min(len(base), 20 * SR)].copy()
+    if fade: k = int(0.4 * SR); head[-k:] *= (10 ** (-np.linspace(0.0, 100.0, k) / 20)).astype(np.float32)   # 100 dB over 0.4 s: no cliff
     put("clean_head", head)
     # click: a 40 ms burst that starts at its peak (-25 dB) and decays, in 0.5 s of silence each side. (A burst of steady noise
     # is NOT a click by the rule: its largest sample comes late, so its rise is slow. That shape is here too, as the negative.)

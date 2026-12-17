@@ -86,8 +86,8 @@ def make_sims(out, cli, base):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_g1
     bx, _ = sf.read(base, dtype="float32", always_2d=True); bx = bx.mean(1)
-    syn = test_g1.synth(bx, out); clean = syn["clean_head"]
-    rng = np.random.default_rng(7); z = lambda s: np.zeros(int(s * SR), np.float32); head = bx[: 20 * SR]
+    syn = test_g1.synth(bx, out, fade=True); clean = syn["clean_head"]
+    rng = np.random.default_rng(7); z = lambda s: np.zeros(int(s * SR), np.float32); head = sf.read(clean, dtype="float32")[0]
     def put(name, x):
         p = os.path.join(out, f"sim_{name}.wav"); sf.write(p, np.clip(x, -1, 1).astype(np.float32), SR, subtype="FLOAT"); return p
     # a "good" take for the opening cases: digital silence, then the take
@@ -100,6 +100,8 @@ def make_sims(out, cli, base):
         bad = padded(name)
         for cure in (0, 1, 2, 4, 99):            # never bad / cured by the 1st, 2nd, 4th rollback / never cured
             sims.append((f"{name}_cure{cure}", bad, padded("clean_head"), cure, []))
+        for cure in (1, 3, 99):                  # with the floor limits raised, so that the take's own floor is not what fires first
+            sims.append((f"{name}_hifloor_cure{cure}", bad, padded("clean_head"), cure, ["--floor", "-45,-50"]))
     for cure in (0, 1, 3, 7, 99): sims.append((f"leadin_cure{cure}", syn["leadin"], quiet_open, cure, []))
     for cure in (1, 3, 99): sims.append((f"leadin_off_cure{cure}", syn["leadin"], quiet_open, cure, ["--lead", "off"]))
     for cure in (1, 3, 6, 99): sims.append((f"nospeech_cure{cure}", murmur_long, quiet_open, cure, []))
