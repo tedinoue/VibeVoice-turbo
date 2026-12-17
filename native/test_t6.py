@@ -7,6 +7,8 @@ The two cannot hold the model on a 6 GB card at once, so the test runs in three 
         last hidden state, every step's logits and token, every frame's latent, the wav. Voices come from cache entries
         built from the files (each voice alone at its file's length). Writes OUT/t6/<case>.npz, <case>_py.wav, cases.json.
   python native/test_t6.py run OUT --model-dir DIR --tokenizer-dir DIR --turboc PATH     runs turboc on each case with --dump.
+  python native/test_t6.py audio32 OUT --model ID     no GPU. A float32 copy of the acoustic decoder on the CPU decodes Python's
+        latents; Python's wav and turboc's teacher-forced audio are each measured against it.
   python native/test_t6.py compare OUT     no GPU. Per case: prompt ids equal; voice features, prompt embeddings and the last
         hidden state within bf16 noise of Python's; the sampled tokens against Python's (first difference); logits, latents
         and audio over the steps before it; time per step.
@@ -16,7 +18,7 @@ The loop itself is checked with TEACHER FORCING (the run step's second invocatio
 logits, token and latent itself, but then continues from Python's token and Python's latent, so each step is compared with
 Python on the same history and no difference can build up. Checks: every step and frame ran; each step's token
 probabilities within 0.15 of Python's; each frame's latent within bf16 noise of Python's (median under 5%); and the audio
-turboc decodes from Python's latents within 0.02 of full scale of Python's wav.
+turboc decodes from Python's latents no further from a float32 decoder's than twice Python's own audio is.
 Free-running, the two renderers part: the loop feeds each frame back, and a difference of bf16-rounding size in the first
 frame grows until the takes are different takes (reported, with the frame-by-frame growth; test_t6c.py measures the same
 growth between two Python renders that differ by a perturbation of that size)."""
@@ -192,7 +194,13 @@ else:
     if all("error" not in f for f in fo):
         check("teacher-forced: each step's logits against Python's", all(f["prob_max_abs"] < 0.15 for f in fo), "; ".join(f"{r['name']}: logits within {r['forced']['logits_max_abs']:.2f}, token probabilities within {r['forced']['prob_max_abs']:.3f}, same sampled token on {r['forced']['same_token']} of {r['forced']['steps']} steps" for r in ok))
         check("teacher-forced: each frame's latent against Python's", all(f["latent_rel_median"] < 0.05 and f["latent_rel_p90"] < 0.15 for f in fo), "; ".join(f"{r['name']}: relative error median {r['forced']['latent_rel_median']:.4f}, 90th percentile {r['forced']['latent_rel_p90']:.4f}, max {r['forced']['latent_rel_max']:.3f} (frame {r['forced']['latent_worst_frame']})" for r in ok))
-        check("teacher-forced: audio from Python's latents against Python's audio", all(f["audio_samples"] == f["audio_python_samples"] and f["audio_max_abs"] < 0.02 for f in fo), "; ".join(f"{r['name']}: {r['forced']['audio_samples']} samples, largest difference {r['forced']['audio_max_abs']:.4f} of full scale, relative {r['forced']['audio_rel']:.4f}" for r in ok))
+        print("INFO teacher-forced audio (decoded from Python's latents) against Python's wav: " + "; ".join(f"{r['name']}: {r['forced']['audio_samples']} samples, largest difference {r['forced']['audio_max_abs']:.4f} of full scale, relative {r['forced']['audio_rel']:.4f}" for r in ok))
+        a32 = os.path.join(T6, "t6_audio32.json")   # written by the audio32 step: both renderers' audio against a float32 decoder
+        if os.path.exists(a32):
+            A = json.load(open(a32))
+            check("teacher-forced: audio against the float32 decoder, turboc no further than twice Python", all(f["audio_samples"] == f["audio_python_samples"] for f in fo) and all(x["turboc_max"] <= max(2 * x["python_max"], 0.005) and x["turboc_rel"] <= 2 * x["python_rel"] for x in A),
+                  "; ".join(f"{x['name']}: largest error turboc {x['turboc_max']:.4f} / Python {x['python_max']:.4f}, relative {x['turboc_rel']:.4f} / {x['python_rel']:.4f}" for x in A))
+        else: check("teacher-forced: audio against the float32 decoder (run the audio32 step first)", False, "t6_audio32.json is missing")
     print("INFO free-running latent error against Python by frame: " + "; ".join(f"{r['name']}: " + ", ".join(f"{k}: {v:.2f}" for k, v in r["free_latent_rel_by_frame"].items()) for r in ok))
     check("every case ran", len(ok) == len(R), "; ".join(f"{r['name']}: rc {r['rc']}" for r in R))
     check("prompt ids and mask identical", all(r["ids_equal"] for r in ok), "")
