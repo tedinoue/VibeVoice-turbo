@@ -4,3 +4,4 @@ native/libvvnative.so
 native/n0_result.json
 native/turboc/text_cli
 native/turboc/vv_unicode.inc
+native/turboc/st_cli
