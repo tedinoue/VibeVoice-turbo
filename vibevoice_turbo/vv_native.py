@@ -27,7 +27,7 @@ def _lib():
         lib.vvn_lm_create.argtypes = [ctypes.c_int] * 5 + [ctypes.c_float, ctypes.c_int]
         lib.vvn_lm_set_layer.argtypes = [ctypes.c_int] + [_P] * 12
         lib.vvn_lm_set_final.argtypes = [_P, _P, _P, ctypes.c_int]
-        lib.vvn_lm_step.argtypes = [_P, _P, _P, ctypes.c_int, _P, _P, _P, _P, _P]
+        lib.vvn_lm_step.argtypes = [_P, _P, _P, ctypes.c_int, _P, _P, _P, _P, _P, _P]
         lib.vvn_diff_create.argtypes = [ctypes.c_int] * 4 + [ctypes.c_float, ctypes.c_int]
         lib.vvn_diff_set_layer.argtypes = [ctypes.c_int] + [_P] * 5
         lib.vvn_diff_set_final.argtypes = [_P] * 4
@@ -83,7 +83,7 @@ def bind(model, max_rows=2, table=16384):
     rc = lib.vvn_lm_set_final(p(lm.norm.weight), cos.data_ptr(), sin.data_ptr(), table)
     if rc: raise RuntimeError(f"vv_native: vvn_lm_set_final failed ({rc})")
     _S.update(model=model, keep=keep, L=cfg.num_hidden_layers, tab=table, H=cfg.hidden_size, max_rows=max_rows,
-              kp=(_P * (2 * cfg.num_hidden_layers))(), vp=(_P * (2 * cfg.num_hidden_layers))(), cap=(ctypes.c_int * 2)(), n=(ctypes.c_int * 2)(), pos=(ctypes.c_int * 2)())
+              kp=(_P * (2 * cfg.num_hidden_layers))(), vp=(_P * (2 * cfg.num_hidden_layers))(), cap=(ctypes.c_int * 2)(), n=(ctypes.c_int * 2)(), pos=(ctypes.c_int * 2)(), ks=(ctypes.c_int * 2)())
 
 
 def _reserve(c, extra=1):
@@ -103,9 +103,12 @@ def _no(why):
 
 
 def prepare(model, pin, nin):
-    """The step's inputs if this call can run natively, else None: (embs, caches, B)."""
+    """The step's inputs if this call can run natively, else None: (embs, caches, B, pos, kstart). pos: each side's position for
+    the new token; kstart: each side's first visible key. Both come from the call's own position_ids and attention_mask (the
+    loop masks the negative side's earlier keys and restarts its positions when a speech segment starts), read with one host
+    copy per side; a mask that is not "zeros then ones" goes to the Python step."""
     if _S["model"] is not model: return _no("not bound")
-    embs, caches = [], []
+    embs, caches, pos, ks = [], [], [], []
     for d in (pin, nin):
         emb = d.get("inputs_embeds")
         if emb is None: emb = model.model.get_input_embeddings()(d["input_ids"])
@@ -113,15 +116,24 @@ def prepare(model, pin, nin):
         c = d["past_key_values"]
         if type(c) is not vv_fast.SlabCache or len(c._bk) != _S["L"]: return _no("cache is not a filled SlabCache")
         if len(set(c._n)) != 1 or len({b.shape[2] for b in c._bk}) != 1: return _no("slab layers differ in length")
-        embs.append(emb.reshape(emb.shape[0], -1).contiguous()); caches.append(c)
-    B = embs[0].shape[0]
-    if B != 1 or embs[1].shape[0] != B: return _no("batch is not 1")
+        if emb.shape[0] != 1: return _no("batch is not 1")
+        n = c._n[0]; am, pid = d.get("attention_mask"), d.get("position_ids")
+        if am is None:
+            p_, s_ = (int(pid.reshape(-1)[-1]) if pid is not None else n), 0
+        else:
+            if am.shape[-1] != n + 1: return _no("attention mask length is not the cache length + 1")
+            a0 = am[0].long(); q = [a0.sum(), a0.argmax()] + ([pid.reshape(-1)[-1].to(a0.device)] if pid is not None else [])
+            v = torch.stack(q).tolist()
+            if v[0] != n + 1 - v[1]: return _no("attention mask is not zeros then ones")
+            s_ = v[1]; p_ = v[2] if pid is not None else n
+        embs.append(emb.reshape(emb.shape[0], -1).contiguous()); caches.append(c); pos.append(p_); ks.append(s_)
+    B = 1
     if embs[0].dtype != torch.bfloat16: return _no("inputs are not bf16")
-    if max(c._n[0] for c in caches) + 1 >= _S["tab"]: return _no("position beyond the RoPE table")
-    return embs, caches, B
+    if max(pos) + 1 >= _S["tab"] or min(pos) < 0: return _no("position beyond the RoPE table")
+    return embs, caches, B, pos, ks
 
 
-def step(embs, caches, B, pos=None):
+def step(embs, caches, B, pos=None, kstart=None):
     """Run the native step on prepared inputs; writes the new key/value rows but does not count them. Returns out [2B, H]."""
     S = _S
     for c in caches: _reserve(c)
@@ -129,9 +141,9 @@ def step(embs, caches, B, pos=None):
         for s, c in enumerate(caches):
             S["kp"][2 * i + s] = c._bk[i].data_ptr(); S["vp"][2 * i + s] = c._bv[i].data_ptr()
     for s, c in enumerate(caches):
-        S["cap"][s] = c._bk[0].shape[2]; S["n"][s] = c._n[0]; S["pos"][s] = c._n[0] if pos is None else pos[s]
+        S["cap"][s] = c._bk[0].shape[2]; S["n"][s] = c._n[0]; S["pos"][s] = c._n[0] if pos is None else pos[s]; S["ks"][s] = 0 if kstart is None else kstart[s]
     out = torch.empty(2 * B, S["H"], device=embs[0].device, dtype=torch.bfloat16)
-    rc = S["lib"].vvn_lm_step(embs[0].data_ptr(), embs[1].data_ptr(), out.data_ptr(), B, S["kp"], S["vp"], S["cap"], S["n"], S["pos"])
+    rc = S["lib"].vvn_lm_step(embs[0].data_ptr(), embs[1].data_ptr(), out.data_ptr(), B, S["kp"], S["vp"], S["cap"], S["n"], S["pos"], S["ks"])
     if rc: raise RuntimeError(f"vv_native: vvn_lm_step failed ({rc})")
     return out
 
@@ -148,8 +160,8 @@ def dual_forward(model, pin, nin):
     from vibevoice.modular.modeling_vibevoice_inference import VibeVoiceCausalLMOutputWithPast
     pr = prepare(model, pin, nin)
     if pr is None: return None
-    embs, caches, B = pr
-    out = step(embs, caches, B); count(caches); STATS["native"] += 1
+    embs, caches, B, pos, ks = pr
+    out = step(embs, caches, B, pos, ks); count(caches); STATS["native"] += 1
     hp, hn = out[:B].unsqueeze(1), out[B:].unsqueeze(1)
     return (VibeVoiceCausalLMOutputWithPast(logits=model.lm_head(hp[:, -1:, :]), past_key_values=caches[0], last_hidden_state=hp),
             VibeVoiceCausalLMOutputWithPast(logits=None, past_key_values=caches[1], last_hidden_state=hn))

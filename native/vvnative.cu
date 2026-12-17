@@ -77,14 +77,14 @@ __global__ void k_qkv_post(const float* __restrict__ fq, const float* __restrict
 
 // scores[rh, j] = scale * q[rh] . k[side row, kv head, j]; one thread per (row-head, key). Lmax = keys of the longer side.
 __global__ void k_attn_scores(const float* __restrict__ qf, const bf16* __restrict__ kP, const bf16* __restrict__ kN, float* __restrict__ sc,
-                              int B, int H, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax, float scale) {
+                              int B, int H, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax, float scale, int s0P, int s0N) {
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int RH = 2 * B * Hq;
     if (idx >= (size_t)RH * Lmax) return;
     const int rh = (int)(idx / Lmax), j = (int)(idx % Lmax);
     const int r = rh / Hq, hq = rh % Hq, hk = hq / (Hq / Hkv);
     const bool neg = r >= B;
-    if (j >= (neg ? LN : LP)) return;
+    if (j >= (neg ? LN : LP) || j < (neg ? s0N : s0P)) return;   // keys before s0 are masked out (the negative side after a restart)
     const int b = neg ? r - B : r, cap = neg ? capN : capP;
     const bf16* k = (neg ? kN : kP) + ((size_t)(b * Hkv + hk) * cap + j) * D;
     const float* q = qf + (size_t)r * H + (size_t)hq * D;
@@ -94,11 +94,12 @@ __global__ void k_attn_scores(const float* __restrict__ qf, const bf16* __restri
 }
 
 // softmax over each row-head's keys, in place. One block per row-head.
-__global__ void k_attn_softmax(float* __restrict__ sc, int B, int Hq, int LP, int LN, int Lmax) {
+__global__ void k_attn_softmax(float* __restrict__ sc, int B, int Hq, int LP, int LN, int Lmax, int s0P, int s0N) {
     __shared__ float sh[256];
     const int rh = blockIdx.x, tid = threadIdx.x;
-    const int L = (rh / Hq) >= B ? LN : LP;
-    float* s = sc + (size_t)rh * Lmax;
+    const bool neg = (rh / Hq) >= B;
+    const int L = (neg ? LN : LP) - (neg ? s0N : s0P);          // the visible keys are [s0, L)
+    float* s = sc + (size_t)rh * Lmax + (neg ? s0N : s0P);
     float m = -INFINITY;
     for (int j = tid; j < L; j += 256) m = fmaxf(m, s[j]);
     sh[tid] = m; __syncthreads();
@@ -114,7 +115,7 @@ __global__ void k_attn_softmax(float* __restrict__ sc, int B, int Hq, int LP, in
 
 // out[r, hq*D + d] = sum_j p[rh, j] * v[side row, kv head, j, d]; one thread per (row-head, d).
 __global__ void k_attn_out(const float* __restrict__ sc, const bf16* __restrict__ vP, const bf16* __restrict__ vN, bf16* __restrict__ out,
-                           int B, int H, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax) {
+                           int B, int H, int D, int Hq, int Hkv, int capP, int capN, int LP, int LN, int Lmax, int s0P, int s0N) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int RH = 2 * B * Hq;
     if (idx >= RH * D) return;
@@ -125,7 +126,7 @@ __global__ void k_attn_out(const float* __restrict__ sc, const bf16* __restrict_
     const bf16* v = (neg ? vN : vP) + (size_t)(b * Hkv + hk) * cap * D + d;
     const float* p = sc + (size_t)rh * Lmax;
     float acc = 0.f;
-    for (int j = 0; j < L; ++j) acc = fmaf(p[j], b2f(v[(size_t)j * D]), acc);
+    for (int j = neg ? s0N : s0P; j < L; ++j) acc = fmaf(p[j], b2f(v[(size_t)j * D]), acc);
     out[(size_t)r * H + (size_t)hq * D + d] = f2b(acc);
 }
 
@@ -361,13 +362,15 @@ int vvn_lm_set_final(const bf16* normw, const bf16* cosT, const bf16* sinT, int 
 // One decode step. embP, embN: [B, H] bf16, the new token's input embedding per row and side. out: [2B, H] bf16 (positive rows
 // first), the final-norm hidden states. kptr, vptr: 2 * L device pointers, layer i's positive slab at [2i], negative at [2i+1],
 // each [B, Hkv, cap, D] bf16. cap, n, pos: per side (0 positive, 1 negative): slab capacity, keys already in the slab, and
-// the new token's position. The step writes the new key/value at index n; the caller then counts it.
+// the new token's position. kstart: per side, the first visible key (0 = all; the generate loop masks the negative side's
+// earlier keys when a speech segment starts). The step writes the new key/value at index n; the caller then counts it.
 int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* const* kptr, void* const* vptr,
-                const int* cap, const int* n, const int* pos) {
+                const int* cap, const int* n, const int* pos, const int* kstart) {
     LM& m = g_lm;
     if (!m.L || !m.normw) return -1;
     const int R = 2 * B, H = m.H, D = m.D, KV = m.KV, I = m.I;
     if (R > m.maxR || n[0] >= cap[0] || n[1] >= cap[1] || pos[0] >= m.tab || pos[1] >= m.tab || pos[0] < 0 || pos[1] < 0) return -4;
+    if (kstart[0] < 0 || kstart[1] < 0 || kstart[0] > n[0] || kstart[1] > n[1]) return -4;
     const int LP = n[0] + 1, LN = n[1] + 1, Lmax = LP > LN ? LP : LN;
     const size_t need = (size_t)R * m.Hq * Lmax;
     if (need > m.sc_cap) {
@@ -385,9 +388,9 @@ int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* cons
         k_rmsnorm<<<R, 256>>>(m.h, l.ln1, m.x, H, m.eps);
         BL(gemm_f32(m.x, l.wq, m.fq, R, H, H)); BL(gemm_f32(m.x, l.wk, m.fk, R, KV, H)); BL(gemm_f32(m.x, l.wv, m.fv, R, KV, H));
         k_qkv_post<<<GRID((size_t)R * H)>>>(m.fq, m.fk, m.fv, l.bq, l.bk, l.bv, cP, sP, cN, sN, kP, vP, kN, vN, m.qf, B, H, KV, D, m.Hkv, cap[0], cap[1], n[0], n[1]);
-        k_attn_scores<<<GRID(need)>>>(m.qf, kP, kN, m.sc, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax, m.scale);
-        k_attn_softmax<<<R * m.Hq, 256>>>(m.sc, B, m.Hq, LP, LN, Lmax);
-        k_attn_out<<<GRID((size_t)R * H)>>>(m.sc, vP, vN, m.att, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax);
+        k_attn_scores<<<GRID(need)>>>(m.qf, kP, kN, m.sc, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax, m.scale, kstart[0], kstart[1]);
+        k_attn_softmax<<<R * m.Hq, 256>>>(m.sc, B, m.Hq, LP, LN, Lmax, kstart[0], kstart[1]);
+        k_attn_out<<<GRID((size_t)R * H)>>>(m.sc, vP, vN, m.att, B, H, D, m.Hq, m.Hkv, cap[0], cap[1], LP, LN, Lmax, kstart[0], kstart[1]);
         BL(gemm_f32(m.att, l.wo, m.fo, R, H, H));
         k_resid<<<GRID((size_t)R * H)>>>(m.h, m.fo, R * H);
         k_rmsnorm<<<R, 256>>>(m.h, l.ln2, m.x, H, m.eps);
