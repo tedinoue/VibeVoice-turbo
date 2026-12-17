@@ -138,9 +138,11 @@ def main():
              "status": {s: sum(r.get("status") == s for r in rows) for s in ("clean", "unresolved", "error")}}
     need = ["floor", "floors", "low", "dead", "click", "dropout", "end", "music", "pure", "lead-in:", "no"]
     missing = [k for k in need if not whys.get(k)]
-    checks = {"every command and every report equal": {"pass": bool(rows) and not bad, "sessions": len(rows), "differ": len(bad), "ticks": sum(r["ticks"] for r in rows)},
-              "every rule caused a rollback in some session": {"pass": not missing, "missing": missing, "by_rule": whys},
-              "the budgets were reached": {"pass": cover["gave_up"] > 0 and cover["stopped"] > 0 and cover["end_cliff_holds"] > 0 and cover["status"]["clean"] > 0 and cover["status"]["error"] > 0, **cover}}
+    checks = {"every command and every report equal": {"pass": bool(rows) and not bad, "sessions": len(rows), "differ": len(bad), "ticks": sum(r["ticks"] for r in rows)}}
+    if sims:   # the two coverage checks are claims about the SIMULATED corpus (built to reach every rule and budget); a set of engine sessions reaches what its takes happen to contain
+        checks["every rule caused a rollback in some session"] = {"pass": not missing, "missing": missing, "by_rule": whys}
+        checks["the budgets were reached"] = {"pass": cover["gave_up"] > 0 and cover["stopped"] > 0 and cover["end_cliff_holds"] > 0 and cover["status"]["clean"] > 0 and cover["status"]["error"] > 0, **cover}
+    else: print("coverage of this set (reported, not a check):", json.dumps(cover))
     json.dump({"checks": checks, "sessions": rows}, open(os.path.join(a.out, "g3a_result.json"), "w"), indent=1)
     for k, c in checks.items(): print(("PASS " if c["pass"] else "FAIL ") + k, {x: y for x, y in c.items() if x != "pass"})
     n = sum(c["pass"] for c in checks.values()); print(f"test_g3a: {n} of {len(checks)}")
