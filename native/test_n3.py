@@ -5,12 +5,13 @@ decode and encode inside real renders.
   A  parity   one take driven by the Python loop; on every frame each network runs natively first on the same input and
               streaming states (its new states are kept aside), then in Python. Per frame: the output's relative error, cosine
               and largest difference, and the largest relative error over the 34 new streaming states.
-              A relative error means little where the signal is near zero: on silent frames these networks turn one bf16
-              rounding into a difference as large as the signal (RMSNorm of near-zero activations; cancellation before the
-              decoder's head). So each frame also runs a CONTROL: Python again from the same states with the input perturbed
-              by 0.3% (about one bf16 rounding). The checks are: on loud frames (audio peak above 0.05) the outputs agree
-              closely; over all frames the native difference is no larger than twice the control's (median and max, outputs
-              and states); and the decoder's audio never differs by more than 0.02 of full scale.
+              The reference is a float32 copy of each network (CPU), run on every frame from the same input and states:
+              the model's weights are bf16, but its arithmetic in float32 is what both bf16 engines approximate. On near-
+              silent frames these networks turn one bf16 rounding into a large relative difference (the activations are a
+              constant pattern over 3200 time steps, so rounding error adds up coherently; RMSNorm then rescales it), so
+              native against torch alone cannot say which is off. The checks: on loud frames (audio peak above 0.05) native
+              and torch agree closely; over all frames native is no further from float32 than twice torch-bf16 (median and
+              max, outputs and states); and the decoder's audio never differs from torch's by more than 0.02 of full scale.
   B  driving  the same take with all native pieces driving (LM step, diffusion loop, both networks): ms per step against
               Python's, sync-timed ms of each network, token sequences compared, call counts. Wavs are kept.
 Run:  python native/test_n3.py OUT --model ID --voices-dir DIR [--tree ROOT]   (after native/build.sh; guards are off)"""
@@ -46,35 +47,47 @@ hop = 1
 for r_ in at.decoder.ratios: hop *= r_
 vv_native.bind_net("dec", at.decoder, 1, at.config.vae_dim); vv_native.bind_net("enc", st.encoder, hop, 1)
 R["layers"] = {k: len(vv_native._N[k]["slots"]) for k in ("dec", "enc")}
-def rel(x, y): x, y = x.double().flatten(), y.double().flatten(); return float((x - y).norm() / y.norm().clamp_min(1e-30))
-def cos(x, y): x, y = x.double().flatten(), y.double().flatten(); return float((x @ y) / (x.norm() * y.norm()).clamp_min(1e-30))
+def rel(x, y): x, y = x.double().flatten().cpu(), y.double().flatten().cpu(); return float((x - y).norm() / y.norm().clamp_min(1e-30))
+def cos(x, y): x, y = x.double().flatten().cpu(), y.double().flatten().cpu(); return float((x @ y) / (x.norm() * y.norm()).clamp_min(1e-30))
 FR = {"dec": [], "enc": []}; OD, OE = at.decode, st.encode
-GC = torch.Generator(device="cuda").manual_seed(99)   # the control's own noise: the take's random streams are not touched
-def perturbed(x): return (x.float() * (1 + 0.003 * torch.randn(x.shape, generator=GC, device=x.device))).to(x.dtype)
-def compare(name, args, call, pick, peak):
-    if args is None: return call(None)
-    c = args[1][0]; before = dict(c.cache)
-    out, states = vv_native.run_net(name, args[0], c, args[1][1])
-    ref = call(None); rt = pick(ref); after = dict(c.cache)
-    c.cache = dict(before); rp = pick(call(perturbed)); ctl = c.cache; c.cache = after
-    worst, wkey, shapes, cworst = 0.0, None, True, 0.0
+# float32 copies of the two networks on the CPU: the reference both bf16 engines are measured against
+import copy
+def order(net):
+    samp = net.upsample_layers if hasattr(net, "upsample_layers") else net.downsample_layers; out = []
+    for i in range(len(net.depths)): out.append(samp[i][0]); out += [b.mixer.conv for b in net.stages[i]]
+    return out + [net.head]
+REF = {}
+for name, net in (("dec", at.decoder), ("enc", st.encoder)):
+    n32 = copy.deepcopy(net).float().cpu(); ids = [m.layer_id for m in order(net)]
+    assert ids == [s_[0] for s_ in vv_native._N[name]["slots"]]
+    REF[name] = (n32, ids, [m.layer_id for m in order(n32)])
+from vibevoice.modular.modular_vibevoice_tokenizer import VibeVoiceTokenizerStreamingCache as SC
+I0 = torch.tensor([0])
+def compare(name, args, call, pick, peak, x32):
+    if args is None: return call()
+    c, idx = args[1]; before = dict(c.cache); n32, ids, ids32 = REF[name]
+    out, states = vv_native.run_net(name, args[0], c, idx)
+    ref = call(); rt = pick(ref)
+    c32 = SC(); c32.cache = {(ids32[i], 0): before[(lid, idx)].float().cpu() for i, lid in enumerate(ids) if (lid, idx) in before}
+    o32 = n32(x32, cache=c32, sample_indices=I0, use_cache=True).flatten()
+    wn, wt, wkey, shapes = 0.0, 0.0, None, True
     for i, (key, sn) in enumerate(states):
-        sp = after.get(key)
+        sp = c.cache.get(key); s32 = c32.cache[(ids32[i], 0)]
         if sp is None or tuple(sp.shape) != tuple(sn.shape): shapes = False; continue
-        if float(sp.float().abs().max()) == 0: continue
-        e = rel(sn, sp); cworst = max(cworst, rel(ctl[key], sp))
-        if e > worst: worst, wkey = e, i
+        if float(s32.abs().max()) == 0: continue
+        e = rel(sn, s32); wt = max(wt, rel(sp, s32))
+        if e > wn: wn, wkey = e, i
     FR[name].append({"rel": rel(out, rt), "cos": cos(out, rt), "max_abs": float((out.float().flatten() - rt.float().flatten()).abs().max()), "scale": float(rt.float().abs().max()),
-                     "peak": peak(rt), "ctl_rel": rel(rp, rt), "ctl_state_rel_max": cworst, "state_rel_max": worst, "state_worst_layer": wkey, "state_shapes_equal": shapes})
+                     "peak": peak(rt), "f32_native": rel(out, o32), "f32_torch": rel(rt, o32), "state_f32_native": wn, "state_f32_torch": wt, "state_worst_layer": wkey, "state_shapes_equal": shapes})
     return ref
 def cmp_decode(latents, cache=None, sample_indices=None, use_cache=False, debug=False):
     x = vv_native.decode_args(at, latents, cache, sample_indices, use_cache)
-    return compare("dec", None if x is None else (x[0], (cache, x[1])), lambda f: OD(latents if f is None else f(latents), cache=cache, sample_indices=sample_indices, use_cache=use_cache, debug=debug),
-                   lambda r: r, lambda rt: float(rt.float().abs().max()))
+    return compare("dec", None if x is None else (x[0], (cache, x[1])), lambda: OD(latents, cache=cache, sample_indices=sample_indices, use_cache=use_cache, debug=debug),
+                   lambda r: r, lambda rt: float(rt.float().abs().max()), None if x is None else latents.reshape(1, -1, 1).float().cpu())
 def cmp_encode(audio, cache=None, sample_indices=None, use_cache=False, debug=False):
     x = vv_native.encode_args(st, audio, cache, sample_indices, use_cache)
-    return compare("enc", None if x is None else (x[0], (cache, x[1])), lambda f: OE(audio if f is None else f(audio), cache=cache, sample_indices=sample_indices, use_cache=use_cache, debug=debug),
-                   lambda r: r.mean, lambda rt: float(audio.float().abs().max()))
+    return compare("enc", None if x is None else (x[0], (cache, x[1])), lambda: OE(audio, cache=cache, sample_indices=sample_indices, use_cache=use_cache, debug=debug),
+                   lambda r: r.mean, lambda rt: float(audio.float().abs().max()), None if x is None else audio.float().cpu())
 at.decode = cmp_decode; st.encode = cmp_encode
 R["cmp"], tok_cmp = render("cmp")
 del at.__dict__["decode"]; del st.__dict__["encode"]
@@ -84,18 +97,19 @@ for name in ("dec", "enc"):
     if not n: R["A"][name] = {"frames": 0}; continue
     mx = lambda k: max(f[k] for f in F); med = lambda k: sorted(f[k] for f in F)[n // 2]
     L = [f for f in F if f["peak"] > 0.05]
-    A = R["A"][name] = {"frames": n, "loud_frames": len(L), "rel_median": med("rel"), "rel_max": mx("rel"), "ctl_rel_median": med("ctl_rel"), "ctl_rel_max": mx("ctl_rel"),
+    A = R["A"][name] = {"frames": n, "loud_frames": len(L), "rel_median": med("rel"), "rel_max": mx("rel"),
                         "loud_rel_max": max((f["rel"] for f in L), default=None), "loud_cos_min": min((f["cos"] for f in L), default=None), "max_abs": mx("max_abs"), "scale": mx("scale"),
-                        "state_rel_median": med("state_rel_max"), "state_rel_max": mx("state_rel_max"), "ctl_state_rel_median": med("ctl_state_rel_max"), "ctl_state_rel_max": mx("ctl_state_rel_max"),
-                        "state_shapes_equal": all(f["state_shapes_equal"] for f in F)}
+                        "f32_native_median": med("f32_native"), "f32_native_max": mx("f32_native"), "f32_torch_median": med("f32_torch"), "f32_torch_max": mx("f32_torch"),
+                        "state_f32_native_median": med("state_f32_native"), "state_f32_native_max": mx("state_f32_native"), "state_f32_torch_median": med("state_f32_torch"), "state_f32_torch_max": mx("state_f32_torch"),
+                        "worst_native_frame": max(range(n), key=lambda i: F[i]["f32_native"]), "state_shapes_equal": all(f["state_shapes_equal"] for f in F)}
     print("A", name, json.dumps(A), flush=True)
     label = "acoustic decoder" if name == "dec" else "semantic encoder"
     check(f"A {label}: every frame compared", n >= R["py1"]["steps"] - 12, f"{n} frames ({len(L)} loud); the take has {R['py1']['steps']} steps")
-    check(f"A {label}: output on loud frames", len(L) > 20 and A["loud_cos_min"] > 0.999 and A["loud_rel_max"] < 0.05, f"{len(L)} frames: relative error max {A['loud_rel_max']:.5f}; cosine min {A['loud_cos_min']:.6f}")
-    check(f"A {label}: output on all frames, against the control", A["rel_median"] <= 2 * A["ctl_rel_median"] and A["rel_max"] <= 2 * A["ctl_rel_max"],
-          f"relative error native median {A['rel_median']:.5f} max {A['rel_max']:.4f}; control (Python, input perturbed 0.3%) median {A['ctl_rel_median']:.5f} max {A['ctl_rel_max']:.4f}")
-    check(f"A {label}: streaming states, against the control", A["state_shapes_equal"] and A["state_rel_median"] <= 2 * A["ctl_state_rel_median"] and A["state_rel_max"] <= 2 * A["ctl_state_rel_max"],
-          f"shapes equal {A['state_shapes_equal']}; worst of {R['layers'][name]} states per frame: native median {A['state_rel_median']:.4f} max {A['state_rel_max']:.4f}; control median {A['ctl_state_rel_median']:.4f} max {A['ctl_state_rel_max']:.4f}")
+    check(f"A {label}: output on loud frames, native against torch", len(L) > 20 and A["loud_cos_min"] > 0.999 and A["loud_rel_max"] < 0.05, f"{len(L)} frames: relative error max {A['loud_rel_max']:.5f}; cosine min {A['loud_cos_min']:.6f}")
+    check(f"A {label}: output against float32, all frames", A["f32_native_median"] <= 2 * A["f32_torch_median"] and A["f32_native_max"] <= 2 * A["f32_torch_max"],
+          f"error against the float32 network: native median {A['f32_native_median']:.5f} max {A['f32_native_max']:.4f} (frame {A['worst_native_frame']}); torch-bf16 median {A['f32_torch_median']:.5f} max {A['f32_torch_max']:.4f}")
+    check(f"A {label}: streaming states against float32", A["state_shapes_equal"] and A["state_f32_native_median"] <= 2 * A["state_f32_torch_median"] and A["state_f32_native_max"] <= 2 * A["state_f32_torch_max"],
+          f"shapes equal {A['state_shapes_equal']}; worst of {R['layers'][name]} states per frame: native median {A['state_f32_native_median']:.4f} max {A['state_f32_native_max']:.4f}; torch-bf16 median {A['state_f32_torch_median']:.4f} max {A['state_f32_torch_max']:.4f}")
     if name == "dec": check("A acoustic decoder: audio difference in absolute terms", A["max_abs"] < 0.02, f"largest sample difference {A['max_abs']:.4f} of full scale (audio peak in the take {A['scale']:.3f})")
 json.dump(FR, open(os.path.join(OUT, "n3_frames.json"), "w"))
 check("A the compare run renders the Python take", tok_cmp == tok_py, f"{len(tok_cmp)} vs {len(tok_py)} tokens")

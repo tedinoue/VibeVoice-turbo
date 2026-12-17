@@ -205,8 +205,9 @@ __global__ void k_dw_block(bf16* __restrict__ x, const bf16* __restrict__ nx, co
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * C) return;
     const int t = i / C, c = i % C;
-    float acc = b ? b2f(b[c]) : 0.f;
+    float acc = 0.f;
     for (int j = 0; j < k; ++j) acc = fmaf(b2f(w[(size_t)c * k + j]), cat_at(st, ctx, nx, C, c, t + j), acc);
+    if (b) acc = rnd(acc) + b2f(b[c]);   // torch: the conv result is rounded to bf16, then the bias is added (output.add_(bias))
     x[i] = f2b(b2f(x[i]) + rnd(b2f(gamma[c]) * rnd(acc)));
 }
 // Patches of a dense causal conv: patch[to, c*k + j] = cat(state, x)[c, to*s + j].
@@ -219,13 +220,13 @@ __global__ void k_patch(const bf16* __restrict__ st, const bf16* __restrict__ x,
 }
 __global__ void k_bias_round(const float* __restrict__ f, const bf16* __restrict__ b, bf16* __restrict__ out, int total, int N) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total) out[i] = f2b(f[i] + (b ? b2f(b[i % N]) : 0.f));
+    if (i < total) out[i] = b ? f2b(rnd(f[i]) + b2f(b[i % N])) : f2b(f[i]);   // conv, then bias: two roundings, as torch
 }
 // act = gelu(round(f + b)), exact (erf) GELU.
 __global__ void k_bias_gelu(const float* __restrict__ f, const bf16* __restrict__ b, bf16* __restrict__ act, int total, int N) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
-    const float v = rnd(f[i] + (b ? b2f(b[i % N]) : 0.f));
+    const float v = b ? rnd(rnd(f[i]) + b2f(b[i % N])) : rnd(f[i]);   // linear on a permuted (non-contiguous) input: matmul, then + bias
     act[i] = f2b(0.5f * v * (1.f + erff(v * 0.70710678118654752f)));
 }
 // x = x + round(gamma * round(f + b)).
@@ -233,7 +234,8 @@ __global__ void k_ffn_resid(bf16* __restrict__ x, const float* __restrict__ f, c
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int c = i % C;
-    x[i] = f2b(b2f(x[i]) + rnd(b2f(g[c]) * rnd(f[i] + (b ? b2f(b[c]) : 0.f))));
+    const float v = b ? rnd(rnd(f[i]) + b2f(b[c])) : rnd(f[i]);
+    x[i] = f2b(b2f(x[i]) + rnd(b2f(g[c]) * v));
 }
 // Rows for a transposed conv: the last frame of the state first (when there is one), then the new frames.
 __global__ void k_tr_rows(const bf16* __restrict__ st, int len_in, const bf16* __restrict__ x, bf16* __restrict__ rows, int T, int C, int hp) {
@@ -249,9 +251,9 @@ __global__ void k_ola(const float* __restrict__ full, const bf16* __restrict__ b
     if (i >= T * s * Cout) return;
     const int n = i / Cout, o = i % Cout, t = n / s, r = n % s, row = t + hp;
     const size_t W = (size_t)Cout * k;
-    float acc = (b ? b2f(b[o]) : 0.f) + full[row * W + (size_t)o * k + r];
+    float acc = full[row * W + (size_t)o * k + r];
     if (row > 0) acc += full[(row - 1) * W + (size_t)o * k + s + r];
-    out[i] = f2b(acc);
+    out[i] = b ? f2b(rnd(acc) + b2f(b[o])) : f2b(acc);
 }
 
 struct Layer { const bf16 *ln1, *wq, *bq, *wk, *bk, *wv, *bv, *wo, *ln2, *wg, *wu, *wd; };
