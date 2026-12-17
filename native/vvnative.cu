@@ -7,10 +7,14 @@
 //       reading and writing the key/value slabs of vv_fast.SlabCache in place.
 //   N2  vvn_diff_*: the diffusion head's sampling loop for one frame (condition projection, S head passes on
 //       [conditioned; unconditioned] rows, classifier-free guidance, and the solver step as per-step coefficients).
+//   N3  vvn_net_*: the streaming convolution networks of the tokenizers (acoustic decoder, semantic encoder) for one
+//       frame of one row: dense causal convolutions, transposed convolutions and ConvNeXt-style blocks, with each
+//       layer's streaming state read from the caller's tensors and written to fresh ones.
 // Rounding follows torch's bf16 path where it is cheap to (norm, bias, RoPE, residual, MLP); attention runs in fp32.
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -181,6 +185,75 @@ __global__ void k_cfg_step(const float* __restrict__ eps, bf16* __restrict__ sp,
     sp[i] = f2b(prev);
 }
 
+// ---- N3 kernels: the tokenizers' streaming conv networks. Activations are [T, C] bf16 (one row per time step); a
+// layer's streaming state is [C, len] bf16 as VibeVoiceTokenizerStreamingCache holds it (channel-major). ----
+// The value at position p of cat(state, src) for channel c; a null state of length len_in reads as zeros.
+static inline __device__ float cat_at(const bf16* st, int len_in, const bf16* src, int C, int c, int p) {
+    if (p < len_in) return st ? b2f(st[(size_t)c * len_in + p]) : 0.f;
+    return b2f(src[(size_t)(p - len_in) * C + c]);
+}
+// New state = the last len_out positions of cat(state, src).
+__global__ void k_state(const bf16* __restrict__ st, int len_in, const bf16* __restrict__ src, bf16* __restrict__ out, int len_out, int T, int C) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= C * len_out) return;
+    const int c = i / len_out, q = i % len_out;
+    out[i] = f2b(cat_at(st, len_in, src, C, c, len_in + T - len_out + q));
+}
+// Depthwise causal conv of the normed input (with its state as left context), times gamma, added to x.
+__global__ void k_dw_block(bf16* __restrict__ x, const bf16* __restrict__ nx, const bf16* __restrict__ w, const bf16* __restrict__ b, const bf16* __restrict__ gamma,
+                           const bf16* __restrict__ st, int T, int C, int k, int ctx) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * C) return;
+    const int t = i / C, c = i % C;
+    float acc = b ? b2f(b[c]) : 0.f;
+    for (int j = 0; j < k; ++j) acc = fmaf(b2f(w[(size_t)c * k + j]), cat_at(st, ctx, nx, C, c, t + j), acc);
+    x[i] = f2b(b2f(x[i]) + rnd(b2f(gamma[c]) * rnd(acc)));
+}
+// Patches of a dense causal conv: patch[to, c*k + j] = cat(state, x)[c, to*s + j].
+__global__ void k_patch(const bf16* __restrict__ st, const bf16* __restrict__ x, bf16* __restrict__ patch, int To, int Cin, int k, int s, int ctx) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int K = Cin * k;
+    if (i >= (size_t)To * K) return;
+    const int to = (int)(i / K), e = (int)(i % K), c = e / k, j = e % k;
+    patch[i] = f2b(cat_at(st, ctx, x, Cin, c, to * s + j));
+}
+__global__ void k_bias_round(const float* __restrict__ f, const bf16* __restrict__ b, bf16* __restrict__ out, int total, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) out[i] = f2b(f[i] + (b ? b2f(b[i % N]) : 0.f));
+}
+// act = gelu(round(f + b)), exact (erf) GELU.
+__global__ void k_bias_gelu(const float* __restrict__ f, const bf16* __restrict__ b, bf16* __restrict__ act, int total, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float v = rnd(f[i] + (b ? b2f(b[i % N]) : 0.f));
+    act[i] = f2b(0.5f * v * (1.f + erff(v * 0.70710678118654752f)));
+}
+// x = x + round(gamma * round(f + b)).
+__global__ void k_ffn_resid(bf16* __restrict__ x, const float* __restrict__ f, const bf16* __restrict__ b, const bf16* __restrict__ g, int total, int C) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int c = i % C;
+    x[i] = f2b(b2f(x[i]) + rnd(b2f(g[c]) * rnd(f[i] + (b ? b2f(b[c]) : 0.f))));
+}
+// Rows for a transposed conv: the last frame of the state first (when there is one), then the new frames.
+__global__ void k_tr_rows(const bf16* __restrict__ st, int len_in, const bf16* __restrict__ x, bf16* __restrict__ rows, int T, int C, int hp) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (T + hp) * C) return;
+    const int r = i / C, c = i % C;
+    rows[i] = (hp && r == 0) ? st[(size_t)c * len_in + len_in - 1] : x[(size_t)(r - hp) * C + c];
+}
+// Overlap-add of a stride-s, kernel-2s transposed conv, right half of the last frame held back (causal trim):
+// out[t*s + r, o] = b[o] + full[t][o, r] + full[t-1][o, s + r].
+__global__ void k_ola(const float* __restrict__ full, const bf16* __restrict__ b, bf16* __restrict__ out, int T, int Cout, int k, int s, int hp) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * s * Cout) return;
+    const int n = i / Cout, o = i % Cout, t = n / s, r = n % s, row = t + hp;
+    const size_t W = (size_t)Cout * k;
+    float acc = (b ? b2f(b[o]) : 0.f) + full[row * W + (size_t)o * k + r];
+    if (row > 0) acc += full[(row - 1) * W + (size_t)o * k + s + r];
+    out[i] = f2b(acc);
+}
+
 struct Layer { const bf16 *ln1, *wq, *bq, *wk, *bk, *wv, *bv, *wo, *ln2, *wg, *wu, *wd; };
 struct LM {
     int L = 0, H = 0, Hq = 0, Hkv = 0, D = 0, I = 0, KV = 0, maxR = 0, tab = 0;
@@ -201,6 +274,21 @@ static cublasStatus_t gemm_f32(const bf16* x, const bf16* W, float* y, int T, in
 #define GRID(n) (unsigned)(((size_t)(n) + 255) / 256), 256
 #define BL(call) do { cublasStatus_t st_ = (call); if (st_ != CUBLAS_STATUS_SUCCESS) return 2000 + (int)st_; } while (0)
 #define CU(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) return 1000 + (int)e_; } while (0)
+
+enum { OP_CONV = 0, OP_CONVTR = 1, OP_BLOCK = 2 };
+struct COp { int kind, Cin, Cout, k, s, ctx; const bf16 *w, *b, *n1, *gamma, *n2, *w1, *b1, *w2, *b2, *g2; };
+struct CNet {
+    std::vector<COp> ops; int T0 = 0, C0 = 0, outTC = 0; float eps = 1e-5f; bool ready = false;
+    bf16 *xa = nullptr, *xb = nullptr, *nx = nullptr, *act = nullptr, *patch = nullptr; float* f = nullptr;
+};
+static std::vector<CNet> g_nets;
+
+// y[T, N] (fp32) = x[T, K] @ Wm[K, N] with Wm row-major (the layout of a ConvTranspose1d weight [Cin, Cout*k]).
+static cublasStatus_t gemm_f32_n(const bf16* x, const bf16* Wm, float* y, int T, int N, int K) {
+    const float alpha = 1.0f, beta = 0.0f;   // column-major view: Y[N, T] = A[N, K] @ X[K, T]
+    return cublasGemmEx(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, N, T, K, &alpha, Wm, CUDA_R_16BF, N, x, CUDA_R_16BF, K,
+                        &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+}
 
 struct DLayer { const bf16 *ada, *normw, *wg, *wu, *wd; };
 struct Diff {
@@ -369,6 +457,98 @@ int vvn_diff_run(const bf16* cond, const bf16* noise, bf16* out, int N, int step
         k_cfg_step<<<GRID((size_t)N * Dl)>>>(d.feps, d.sp, d.mprev, N, Dl, cfg, c[0], c[1], c[2], c[3], c[4], k > 0);
     }
     CU(cudaMemcpyAsync(out, d.sp, (size_t)N * Dl * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    CU(cudaGetLastError());
+    return 0;
+}
+
+// ---- N3: a streaming conv network, described layer by layer, then run one frame at a time ----
+// A new network whose input is [T0, C0]; returns its id (>= 0).
+int vvn_net_create(int T0, int C0, float eps) {
+    if (!g_blas) return -1;
+    g_nets.emplace_back(); CNet& n = g_nets.back(); n.T0 = T0; n.C0 = C0; n.eps = eps;
+    return (int)g_nets.size() - 1;
+}
+// kind 0: dense causal Conv1d, weight [Cout, Cin, k]; kind 1: ConvTranspose1d with k == 2 s, weight [Cin, Cout, k]. bias [Cout] or null.
+int vvn_net_add_conv(int id, int kind, int Cin, int Cout, int k, int s, int ctx, const bf16* w, const bf16* b) {
+    if (id < 0 || id >= (int)g_nets.size() || g_nets[id].ready) return -3;
+    if (kind == OP_CONVTR && k != 2 * s) return -5;
+    if (kind == OP_CONV && ctx != k - s) return -5;
+    COp o{}; o.kind = kind; o.Cin = Cin; o.Cout = Cout; o.k = k; o.s = s; o.ctx = ctx; o.w = w; o.b = b;
+    g_nets[id].ops.push_back(o); return 0;
+}
+// A block: RMSNorm, depthwise conv (weight [C, 1, k], state ctx = k - 1), gamma, residual; RMSNorm, linear1 [4C, C], GELU, linear2 [C, 4C], gamma, residual.
+int vvn_net_add_block(int id, int C, int k, int ctx, int ffn, const bf16* n1, const bf16* dw, const bf16* db, const bf16* gamma,
+                      const bf16* n2, const bf16* w1, const bf16* b1, const bf16* w2, const bf16* b2, const bf16* g2) {
+    if (id < 0 || id >= (int)g_nets.size() || g_nets[id].ready) return -3;
+    if (ctx != k - 1) return -5;
+    COp o{}; o.kind = OP_BLOCK; o.Cin = C; o.Cout = ffn; o.k = k; o.s = 1; o.ctx = ctx; o.w = dw; o.b = db; o.n1 = n1; o.gamma = gamma;
+    o.n2 = n2; o.w1 = w1; o.b1 = b1; o.w2 = w2; o.b2 = b2; o.g2 = g2;
+    g_nets[id].ops.push_back(o); return 0;
+}
+// Size the scratch. Returns the output's element count (T * C), or a negative error.
+int vvn_net_finish(int id) {
+    if (id < 0 || id >= (int)g_nets.size()) return -3;
+    CNet& n = g_nets[id];
+    size_t mx = (size_t)n.T0 * n.C0, mact = 1, mpatch = 1, mf = 1; int T = n.T0, C = n.C0;
+    for (const COp& o : n.ops) {
+        if (o.Cin != C) return -6;
+        if (o.kind == OP_CONV) {
+            if ((T + o.ctx - o.k) % o.s) return -7;
+            const int To = (T + o.ctx - o.k) / o.s + 1;
+            mpatch = std::max(mpatch, (size_t)To * o.Cin * o.k); mf = std::max(mf, (size_t)To * o.Cout); T = To; C = o.Cout;
+        } else if (o.kind == OP_CONVTR) {
+            mpatch = std::max(mpatch, (size_t)(T + 1) * o.Cin); mf = std::max(mf, (size_t)(T + 1) * o.Cout * o.k); T = T * o.s; C = o.Cout;
+        } else {
+            mact = std::max(mact, (size_t)T * o.Cout); mf = std::max(mf, (size_t)T * o.Cout);
+        }
+        mx = std::max(mx, (size_t)T * C);
+    }
+    CU(cudaMalloc(&n.xa, mx * sizeof(bf16))); CU(cudaMalloc(&n.xb, mx * sizeof(bf16))); CU(cudaMalloc(&n.nx, mx * sizeof(bf16)));
+    CU(cudaMalloc(&n.act, mact * sizeof(bf16))); CU(cudaMalloc(&n.patch, mpatch * sizeof(bf16))); CU(cudaMalloc(&n.f, mf * sizeof(float)));
+    n.outTC = T * C; n.ready = true;
+    return n.outTC;
+}
+// One frame. in: [T0, C0] bf16; out: the network's output, bf16. Per conv layer in order (blocks count their depthwise conv):
+// st_in[i] its state [C, st_in_len[i]] or null (null with a length = zeros; length 0 = no state yet), st_out[i] where to write
+// the new state [C, st_out_len[i]].
+int vvn_net_run(int id, const bf16* in, bf16* out, void* const* st_in, const int* st_in_len, void* const* st_out, const int* st_out_len) {
+    if (id < 0 || id >= (int)g_nets.size() || !g_nets[id].ready) return -3;
+    CNet& n = g_nets[id];
+    bf16 *cur = n.xa, *oth = n.xb; int T = n.T0, C = n.C0, sl = 0;
+    CU(cudaMemcpyAsync(cur, in, (size_t)T * C * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    for (const COp& o : n.ops) {
+        const bf16* si = (const bf16*)st_in[sl]; bf16* so = (bf16*)st_out[sl]; const int li = st_in_len[sl], lo = st_out_len[sl];
+        if (o.kind == OP_CONV) {
+            if (li != o.ctx || lo != o.ctx) return -8;
+            const int To = (T + o.ctx - o.k) / o.s + 1, K = o.Cin * o.k;
+            k_patch<<<GRID((size_t)To * K)>>>(si, cur, n.patch, To, o.Cin, o.k, o.s, o.ctx);
+            BL(gemm_f32(n.patch, o.w, n.f, To, o.Cout, K));
+            k_bias_round<<<GRID((size_t)To * o.Cout)>>>(n.f, o.b, oth, To * o.Cout, o.Cout);
+            k_state<<<GRID((size_t)C * lo)>>>(si, li, cur, so, lo, T, C);
+            bf16* t_ = cur; cur = oth; oth = t_; T = To; C = o.Cout;
+        } else if (o.kind == OP_CONVTR) {
+            if (li < 0 || li > o.ctx || lo != (li + T < o.ctx ? li + T : o.ctx)) return -8;
+            const int hp = li > 0 ? 1 : 0;
+            k_tr_rows<<<GRID((size_t)(T + hp) * C)>>>(si, li, cur, n.patch, T, C, hp);
+            BL(gemm_f32_n(n.patch, o.w, n.f, T + hp, o.Cout * o.k, C));
+            k_ola<<<GRID((size_t)T * o.s * o.Cout)>>>(n.f, o.b, oth, T, o.Cout, o.k, o.s, hp);
+            k_state<<<GRID((size_t)C * lo)>>>(si, li, cur, so, lo, T, C);
+            bf16* t_ = cur; cur = oth; oth = t_; T = T * o.s; C = o.Cout;
+        } else {
+            if (li != o.ctx || lo != o.ctx) return -8;
+            const int F = o.Cout;
+            k_rmsnorm<<<T, 256>>>(cur, o.n1, n.nx, C, n.eps);
+            k_state<<<GRID((size_t)C * lo)>>>(si, li, n.nx, so, lo, T, C);
+            k_dw_block<<<GRID((size_t)T * C)>>>(cur, n.nx, o.w, o.b, o.gamma, si, T, C, o.k, o.ctx);
+            k_rmsnorm<<<T, 256>>>(cur, o.n2, n.nx, C, n.eps);
+            BL(gemm_f32(n.nx, o.w1, n.f, T, F, C));
+            k_bias_gelu<<<GRID((size_t)T * F)>>>(n.f, o.b1, n.act, T * F, F);
+            BL(gemm_f32(n.act, o.w2, n.f, T, C, F));
+            k_ffn_resid<<<GRID((size_t)T * C)>>>(cur, n.f, o.b2, o.g2, T * C, C);
+        }
+        ++sl;
+    }
+    CU(cudaMemcpyAsync(out, cur, (size_t)T * C * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
     CU(cudaGetLastError());
     return 0;
 }

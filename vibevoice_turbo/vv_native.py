@@ -15,7 +15,7 @@ import torch
 from vibevoice_turbo import vv_fast
 
 LIB = os.environ.get("VV_NATIVE_LIB") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native", "libvvnative.so")
-STATS = {"native": 0, "fallback": 0, "why": {}, "diff_native": 0, "diff_fallback": 0}
+STATS = {"native": 0, "fallback": 0, "why": {}, "diff_native": 0, "diff_fallback": 0, "net_native": 0, "net_fallback": 0}
 _S = {"lib": None, "model": None, "keep": None, "L": 0, "tab": 0, "patched": []}
 _P = ctypes.c_void_p
 
@@ -32,6 +32,11 @@ def _lib():
         lib.vvn_diff_set_layer.argtypes = [ctypes.c_int] + [_P] * 5
         lib.vvn_diff_set_final.argtypes = [_P] * 4
         lib.vvn_diff_run.argtypes = [_P, _P, _P, ctypes.c_int, ctypes.c_int, _P, _P, ctypes.c_float]
+        lib.vvn_net_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        lib.vvn_net_add_conv.argtypes = [ctypes.c_int] * 7 + [_P, _P]
+        lib.vvn_net_add_block.argtypes = [ctypes.c_int] * 5 + [_P] * 10
+        lib.vvn_net_finish.argtypes = [ctypes.c_int]
+        lib.vvn_net_run.argtypes = [ctypes.c_int, _P, _P, _P, _P, _P, _P]
         rc = lib.vvn_init()
         if rc: raise RuntimeError(f"vv_native: vvn_init failed ({rc})")
         _S["lib"] = lib
@@ -244,6 +249,132 @@ def install_diffusion(model):
 
 def uninstall_diffusion():
     if _D.get("py") is not None: patch_name("_sample_rows", _D["py"])
+
+
+# ---- N3: the tokenizers' streaming conv networks (acoustic decoder, semantic encoder) ----
+_N = {}   # name -> {"id", "slots": [(layer_id, C, ctx, kind, T_in)], "T0", "C0", "out", "keep", "orig"}
+
+
+def bind_net(name, net, T0, C0):
+    """Describe a TokenizerDecoder or TokenizerEncoder to the library, layer by layer, in the order its forward runs them."""
+    from vibevoice.modular import modular_vibevoice_tokenizer as Tk
+    if name in _N: return _N[name]
+    lib = _lib(); keep = []; slots = []
+    def p(t):
+        if t is None: return None
+        t = t.data
+        if not t.is_contiguous() or t.dtype != torch.bfloat16: raise RuntimeError(f"vv_native: a {name} weight is not contiguous bf16")
+        keep.append(t); return t.data_ptr()
+    if type(net.norm) is not torch.nn.Identity: raise RuntimeError("vv_native: the network's last norm is not disabled")
+    b0 = net.stages[0][0]; eps = float(b0.norm.eps)
+    nid = lib.vvn_net_create(T0, C0, eps)
+    if nid < 0: raise RuntimeError(f"vv_native: vvn_net_create failed ({nid})")
+    T = [T0]
+    def conv(m):
+        if isinstance(m, Tk.SConv1d):
+            c = m.conv.conv
+            if type(c) is not torch.nn.Conv1d or c.groups != 1 or c.dilation[0] != 1 or not m.causal: raise RuntimeError("vv_native: unexpected conv")
+            rc = lib.vvn_net_add_conv(nid, 0, c.in_channels, c.out_channels, c.kernel_size[0], c.stride[0], m.context_size, p(c.weight), p(c.bias))
+            slots.append((m.layer_id, c.in_channels, m.context_size, 0, T[0])); T[0] = (T[0] + m.context_size - c.kernel_size[0]) // c.stride[0] + 1
+        elif isinstance(m, Tk.SConvTranspose1d):
+            c = m.convtr.convtr
+            if type(c) is not torch.nn.ConvTranspose1d or c.groups != 1 or not m.causal or float(m.trim_right_ratio) != 1.0 or m.context_size != c.kernel_size[0] - 1:
+                raise RuntimeError("vv_native: unexpected transposed conv")
+            rc = lib.vvn_net_add_conv(nid, 1, c.in_channels, c.out_channels, c.kernel_size[0], c.stride[0], m.context_size, p(c.weight), p(c.bias))
+            slots.append((m.layer_id, c.in_channels, m.context_size, 1, T[0])); T[0] = T[0] * c.stride[0]
+        else:
+            raise RuntimeError(f"vv_native: unexpected layer {type(m).__name__}")
+        if rc: raise RuntimeError(f"vv_native: vvn_net_add_conv failed ({rc})")
+    def block(b):
+        m = b.mixer.conv; c = m.conv.conv
+        if (type(b.norm) is not Tk.ConvRMSNorm or c.groups != c.in_channels or b.gamma is None or b.ffn_gamma is None or float(b.norm.eps) != eps
+                or float(b.ffn_norm.eps) != eps or type(b.ffn.gelu).__name__ != "GELUActivation"):
+            raise RuntimeError("vv_native: unexpected block")
+        rc = lib.vvn_net_add_block(nid, c.in_channels, c.kernel_size[0], m.context_size, b.ffn.linear1.weight.shape[0], p(b.norm.weight), p(c.weight), p(c.bias), p(b.gamma),
+                                   p(b.ffn_norm.weight), p(b.ffn.linear1.weight), p(b.ffn.linear1.bias), p(b.ffn.linear2.weight), p(b.ffn.linear2.bias), p(b.ffn_gamma))
+        if rc: raise RuntimeError(f"vv_native: vvn_net_add_block failed ({rc})")
+        slots.append((m.layer_id, c.in_channels, m.context_size, 0, T[0]))
+    samp = net.upsample_layers if hasattr(net, "upsample_layers") else net.downsample_layers
+    for i in range(len(net.depths)):
+        if len(samp[i]) != 1: raise RuntimeError("vv_native: unexpected resampling stage")
+        conv(samp[i][0])
+        for b in net.stages[i]: block(b)
+    conv(net.head)
+    out = lib.vvn_net_finish(nid)
+    if out < 0: raise RuntimeError(f"vv_native: vvn_net_finish failed ({out})")
+    n = len(slots)
+    _N[name] = dict(id=nid, slots=slots, T0=T0, C0=C0, out=out, keep=keep, si=(_P * n)(), sil=(ctypes.c_int * n)(), so=(_P * n)(), sol=(ctypes.c_int * n)())
+    return _N[name]
+
+
+def run_net(name, x, cache, idx):
+    """One frame through a bound network. x: [T0 * C0] bf16 (any shape with that memory). Reads row idx's states from the cache and
+    returns (out, states): out a new flat bf16 tensor, states [(key, tensor [C, len])] to store; the cache itself is not changed."""
+    N = _N[name]; lens = []; total = 0; held = []
+    for i, (lid, C, ctx, kind, T) in enumerate(N["slots"]):
+        st = cache.cache.get((lid, idx))
+        if st is None:
+            N["si"][i] = None; li = 0 if kind else ctx
+        else:
+            if not st.is_contiguous(): st = st.contiguous()
+            held.append(st); N["si"][i] = st.data_ptr(); li = st.shape[-1]
+            if st.shape[0] != C or st.dtype != torch.bfloat16: raise RuntimeError("vv_native: a streaming state has an unexpected shape or dtype")
+        lo = min(ctx, li + T) if kind else ctx
+        N["sil"][i] = li; N["sol"][i] = lo; lens.append((C, lo, total)); total += C * lo
+    flat = torch.empty(total, device=x.device, dtype=torch.bfloat16); base = flat.data_ptr()
+    for i, (C, lo, off) in enumerate(lens): N["so"][i] = base + 2 * off
+    out = torch.empty(N["out"], device=x.device, dtype=torch.bfloat16)
+    rc = _S["lib"].vvn_net_run(N["id"], x.data_ptr(), out.data_ptr(), N["si"], N["sil"], N["so"], N["sol"])
+    if rc: raise RuntimeError(f"vv_native: vvn_net_run({name}) failed ({rc})")
+    return out, [((lid, idx), flat[off: off + C * lo].view(C, lo)) for (lid, _, _, _, _), (C, lo, off) in zip(N["slots"], lens)]
+
+
+def _row(sample_indices):
+    """The single row index of a streaming call without a device sync when vv_fast's memo holds it; None if not one row."""
+    lst = vv_fast._MEMO[1] if vv_fast._MEMO[0] is sample_indices else (sample_indices.tolist() if torch.is_tensor(sample_indices) else list(sample_indices))
+    return lst[0] if len(lst) == 1 else None
+
+
+def decode_args(tok, latents, cache, sample_indices, use_cache):
+    """(x, idx) when a decode call is one streaming frame of one row in bf16, else None."""
+    if not use_cache or cache is None or sample_indices is None or latents.dtype != torch.bfloat16 or latents.numel() != _N["dec"]["C0"]: return None
+    idx = _row(sample_indices)
+    return None if idx is None else (latents.reshape(-1).contiguous(), idx)
+
+
+def encode_args(tok, audio, cache, sample_indices, use_cache):
+    if not use_cache or cache is None or sample_indices is None or audio.dtype != torch.bfloat16 or audio.numel() != _N["enc"]["T0"]: return None
+    idx = _row(sample_indices)
+    return None if idx is None else (audio.reshape(-1).contiguous(), idx)
+
+
+def install_nets(model):
+    """The acoustic tokenizer's decode and the semantic tokenizer's encode run natively for one streaming frame of one row;
+    any other call (voice encoding, batches, no cache) goes to the original method."""
+    from vibevoice.modular.modular_vibevoice_tokenizer import VibeVoiceTokenizerEncoderOutput as Out
+    at, st = model.model.acoustic_tokenizer, model.model.semantic_tokenizer
+    hop = 1
+    for r in at.decoder.ratios: hop *= r
+    bind_net("dec", at.decoder, 1, at.config.vae_dim); bind_net("enc", st.encoder, hop, 1)
+    if "orig" in _N["dec"]: return
+    od, oe = at.decode, st.encode; _N["dec"]["orig"] = od; _N["enc"]["orig"] = oe
+    def decode(latents, cache=None, sample_indices=None, use_cache=False, debug=False):
+        a = decode_args(at, latents, cache, sample_indices, use_cache)
+        if a is None: STATS["net_fallback"] += 1; return od(latents, cache=cache, sample_indices=sample_indices, use_cache=use_cache, debug=debug)
+        out, states = run_net("dec", a[0], cache, a[1]); cache.cache.update(states); STATS["net_native"] += 1
+        return out.view(1, 1, -1)
+    def encode(audio, cache=None, sample_indices=None, use_cache=False, debug=False):
+        a = encode_args(st, audio, cache, sample_indices, use_cache)
+        if a is None: STATS["net_fallback"] += 1; return oe(audio, cache=cache, sample_indices=sample_indices, use_cache=use_cache, debug=debug)
+        out, states = run_net("enc", a[0], cache, a[1]); cache.cache.update(states); STATS["net_native"] += 1
+        return Out(mean=out.view(1, 1, -1))
+    at.decode = decode; st.encode = encode
+
+
+def uninstall_nets(model):
+    at, st = model.model.acoustic_tokenizer, model.model.semantic_tokenizer
+    if "orig" in _N.get("dec", {}):
+        del at.__dict__["decode"]; del st.__dict__["encode"]; del _N["dec"]["orig"]; del _N["enc"]["orig"]
 
 
 def patch(fn):
