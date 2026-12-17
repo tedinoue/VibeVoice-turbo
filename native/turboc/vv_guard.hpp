@@ -790,6 +790,11 @@ struct Watch {
         Cmd c; c.kind = Cmd::RESTORE; c.snap = s; c.keep_rng = keep_rng; return c;
     }
 
+    // The settings a session log starts with, so that the reference watcher can be set up the same way (native/test_g3a.py).
+    std::string session_header() const {
+        std::string g; for (auto& x : guards) g += (g.empty() ? "" : ",") + x;
+        return fs("H %llu %.17g %d %.17g %.17g ", seed, BACK, SAVE_EVERY, FLOOR1, FLOOR2) + (LEAD_LIMIT.has ? fs("%.17g", LEAD_LIMIT.v) : std::string("off")) + " " + mode + " " + (g.empty() ? "-" : g);
+    }
     void init() {
         if (init_) return;
         hann2048_ = hanning(2048); hann4096_ = hanning(4096); fft2048_.init(2048); fft4096_.init(4096); init_ = true;
@@ -814,6 +819,29 @@ inline std::vector<Issue> scan(const std::vector<float>& x, Watch& w, int chunk 
         }
     }
     return w.issues;
+}
+
+// A simulated engine for the decision test: the "model" reads its audio from a file, one 0.133 s chunk per step. While fewer than
+// cure_after rollbacks have happened it reads `bad`, afterwards `good` (the same length), so a defect can persist through any number
+// of retries or be cured by one. At the end of the file the model "picks speech_end": end_cliff() may hold the take one more chunk
+// (of silence). Every append, every tick's answer and every end_cliff answer goes to the session log, in the engine's own format.
+inline void simulate(Watch& w, const std::vector<float>& bad, const std::vector<float>& good, int cure_after, FILE* txt, FILE* f32) {
+    w.init(); fprintf(txt, "%s\n", w.session_header().c_str());
+    const int chunk = 3200; const long cap = 8 * ((long)bad.size() / chunk + 8); std::vector<float> zeros(chunk, 0.f);
+    for (long step = 0; step < cap; ++step) {
+        const Cmd c = w.tick(step);
+        fprintf(txt, "T %ld %d %ld %d %llu\n", step, (int)c.kind, c.kind == Cmd::RESTORE ? c.snap.step : -1L, c.keep_rng ? 1 : 0, c.kind == Cmd::RESTORE && !c.keep_rng ? w.fresh_seed() : 0ULL);
+        if (c.kind == Cmd::SAVE) w.push(step, (int)step);
+        else if (c.kind == Cmd::STOP) break;
+        const size_t pos = w.buf.size(); const float* src;
+        if (pos + chunk > bad.size()) {   // the take's end
+            const bool hold = !w.buf.empty() && w.end_cliff(); fprintf(txt, "E %ld %d\n", step, hold ? 1 : 0);
+            if (!hold) break;
+            src = zeros.data();
+        } else src = (w.rollbacks >= cure_after ? good : bad).data() + pos;
+        w.append(src, chunk); fwrite(src, 4, chunk, f32); fprintf(txt, "A %ld %d\n", step, chunk);
+    }
+    fprintf(txt, "R %s\n", w.report_json().c_str());
 }
 
 }  // namespace vvg

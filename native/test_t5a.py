@@ -29,6 +29,12 @@ for seed in (0, 1, 1234, 2 ** 31 - 1, 2 ** 40 + 12345, 20261217):
 g = torch.Generator(device="cuda").manual_seed(5); s = vv_native.Stream(5)
 a = torch.randn(1, 64, generator=g, device="cuda", dtype=torch.float32); b = torch.randn(37, 64, generator=g, device="cuda", dtype=torch.float32)
 shape_ok = bool((a.flatten() == s.randn(64)).all()) and bool((b.flatten() == s.randn(37 * 64)).all())
+# an exact zero keeps torch's sign: torch stores value * std + mean, so -0.0 becomes +0.0 (the separate tester's case, 12-17)
+ZS = 3822156476022018504; g = torch.Generator(device="cuda").manual_seed(ZS); s = vv_native.Stream(ZS)
+t = torch.randn(46080, generator=g, device="cuda", dtype=torch.float32); m = s.randn(46080)
+zero_ok = int((t.view(torch.int32) != m.view(torch.int32)).sum()) == 0 and int(t.view(torch.int32)[11180]) == 0
+print(f"{'PASS' if zero_ok else 'FAIL'} an exact zero has torch's sign (seed {ZS}, element 11180: torch bits {int(t.view(torch.int32)[11180])}, native bits {int(m.view(torch.int32)[11180])})")
+bad += 0 if zero_ok else 1
 print(f"{'PASS' if bad == 0 else 'FAIL'} values bit-identical: {total - bad} of {total} over 6 seeds and {len(SIZES)} draws each")
 print(f"{'PASS' if shape_ok else 'FAIL'} a [rows, 64] draw equals the flat draw")
 print(f"{'PASS' if state_ok else 'FAIL'} the generator's offset after every call equals the stream's")

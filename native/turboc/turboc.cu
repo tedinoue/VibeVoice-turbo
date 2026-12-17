@@ -26,12 +26,15 @@
 #include "../vvnative.cu"
 #include "vv_safetensors.hpp"
 #include "vv_wav.hpp"
+#include "vv_guard.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <csignal>
 #include <ctime>
 #include <map>
+#include <memory>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -117,7 +120,8 @@ struct Weights {
 struct Net {
     int id = -1, T0 = 0, C0 = 0, out_len = 0, out_C = 0;
     std::vector<int> C, ctx, kind, len;             // per conv layer: state channels, context, 0 conv / 1 transposed, current state length
-    std::vector<bf16*> buf[2]; int cur = 0; bool started = false;
+    std::vector<bf16*> buf[2]; bf16* base[2] = {nullptr, nullptr}; size_t total = 0; int cur = 0; bool started = false;
+    struct State { bool started = false; std::vector<int> len; std::vector<uint16_t> h; };   // the streaming states, on the host
     std::vector<void*> si, so; std::vector<int> sil, sol;
 
     void bind(Weights& W, const std::string& pre, bool decoder, int t0, int c0, float eps) {
@@ -154,9 +158,13 @@ struct Net {
         out_len = vvn_net_finish(id);
         if (out_len < 0) ok(out_len, "vvn_net_finish");
         const size_t n = C.size(); len.assign(n, 0); si.resize(n); so.resize(n); sil.resize(n); sol.resize(n);
-        for (int h = 0; h < 2; ++h) { buf[h].resize(n); for (size_t i = 0; i < n; ++i) buf[h][i] = dalloc<bf16>((size_t)C[i] * ctx[i], "conv state"); }
+        std::vector<size_t> off(n); total = 0; for (size_t i = 0; i < n; ++i) { off[i] = total; total += (size_t)C[i] * ctx[i]; }
+        for (int h = 0; h < 2; ++h) { base[h] = dalloc<bf16>(total, "conv state"); buf[h].resize(n); for (size_t i = 0; i < n; ++i) buf[h][i] = base[h] + off[i]; }
     }
     void reset() { started = false; std::fill(len.begin(), len.end(), 0); }
+    // A guard's snapshot: every layer's state as it stands, and back.
+    void save(State& s) const { s.started = started; s.len = len; s.h.resize(total); if (started) cu(cudaMemcpy(s.h.data(), base[cur], total * sizeof(bf16), cudaMemcpyDeviceToHost), "state save"); }
+    void load(const State& s) { started = s.started; len = s.len; if (started) cu(cudaMemcpy(base[cur], s.h.data(), total * sizeof(bf16), cudaMemcpyHostToDevice), "state load"); }
     // upstream's set_to_zero at a speech_end: every state that exists becomes zeros and keeps its length
     void zero() { if (!started) return; for (size_t i = 0; i < C.size(); ++i) cu(cudaMemsetAsync(buf[cur][i], 0, (size_t)C[i] * ctx[i] * sizeof(bf16), 0), "state zero"); }
     // One call: T time steps in, t_out out. fin: the input's last chunk (a partial stride is padded with zeros); its states are not kept.
@@ -184,10 +192,15 @@ struct Stream {   // torch.Generator(device="cuda").manual_seed(seed), reproduce
 
 struct Job {
     std::string script; std::vector<std::string> voices; std::string out, dump, force_tokens, force_latents;
-    unsigned long long seed = 1234; float cfg = 1.3f, temperature = 0.8f, top_p = 0.95f, max_times = 4.0f; int steps = 7;
+    unsigned long long seed = 1234; float cfg = 1.3f, temperature = 0.8f, max_times = 4.0f; double top_p = 0.95; int steps = 7;
     bool greedy = false, tail_hold = true;
+    // The guards (vv_guard.hpp; TurboC-2). guards: "off" (TurboC-1 exactly), "live", "dry" (detect and report only) or "replay"
+    // (the test: one forced rollback at raw step force_at, force_back steps back, with the random stream restored).
+    std::string guards = "off", lead_limit = "8", keep_dir, session; std::vector<std::string> guards_off = {"gap"};
+    bool voice_floor = true; long force_at = -1; int force_back = 40;
+    std::string test_break;   // tests only: leave one piece of state out of a restore ("negseg", "conv", "rng"), to show the replay test can fail
 };
-struct Result { int steps = 0, frames = 0, tail_held = 0, prompt_tokens = 0, voice_misses = 0; bool finished = false; double audio_s = 0, loop_s = 0, prefill_s = 0, voices_s = 0, total_s = 0; };
+struct Result { int steps = 0, frames = 0, tail_held = 0, prompt_tokens = 0, voice_misses = 0, rollbacks = 0; bool finished = false; double audio_s = 0, loop_s = 0, prefill_s = 0, voices_s = 0, total_s = 0; std::string guard; };
 
 struct Args {
     bool serve = false, quiet = false; std::string model, tokenizer, script_file, text, voices_dir, out_dir, in_dir, host = "127.0.0.1"; int port = 8000; Job job;
@@ -197,6 +210,8 @@ void usage() {
     fprintf(stderr, "usage: turboc --model DIR --tokenizer DIR (--script FILE | --text TEXT) --voice A.wav [--voice B.wav ...] --out OUT.wav\n"
                     "              [--seed N] [--cfg 1.3] [--steps 7] [--temperature 0.8] [--top-p 0.95] [--greedy] [--max-times 4]\n"
                     "              [--no-tail-hold] [--dump DIR] [--quiet] [--force-tokens FILE --force-latents FILE]\n"
+                    "              [--guards off|live|dry|replay] [--guards-off a,b] [--fixed-floor] [--lead-limit strict|off|DB]\n"
+                    "              [--keep-dir DIR] [--session PREFIX] [--force-at STEP --force-back STEPS]\n"
                     "       turboc serve --model DIR --tokenizer DIR --voices-dir DIR --out-dir DIR [--in-dir DIR] [--host 127.0.0.1] [--port 8000]\n");
 }
 
@@ -209,9 +224,14 @@ Args parse(int argc, char** argv) {
         if (k == "--model") a.model = val(); else if (k == "--tokenizer") a.tokenizer = val(); else if (k == "--script") a.script_file = val();
         else if (k == "--text") a.text = val(); else if (k == "--voice") j.voices.push_back(val()); else if (k == "--out") j.out = val();
         else if (k == "--seed") j.seed = std::stoull(val()); else if (k == "--cfg") j.cfg = std::stof(val()); else if (k == "--steps") j.steps = std::stoi(val());
-        else if (k == "--temperature") j.temperature = std::stof(val()); else if (k == "--top-p") j.top_p = std::stof(val()); else if (k == "--max-times") j.max_times = std::stof(val());
+        else if (k == "--temperature") j.temperature = std::stof(val()); else if (k == "--top-p") j.top_p = std::stod(val()); else if (k == "--max-times") j.max_times = std::stof(val());
         else if (k == "--greedy") j.greedy = true; else if (k == "--no-tail-hold") j.tail_hold = false; else if (k == "--dump") j.dump = val(); else if (k == "--quiet") a.quiet = true;
         else if (k == "--force-tokens") j.force_tokens = val(); else if (k == "--force-latents") j.force_latents = val();
+        else if (k == "--guards") j.guards = val(); else if (k == "--fixed-floor") j.voice_floor = false; else if (k == "--lead-limit") j.lead_limit = val();
+        else if (k == "--guards-off") { j.guards_off.clear(); std::stringstream ss(val()); std::string g; while (std::getline(ss, g, ',')) if (!g.empty()) j.guards_off.push_back(g); }
+        else if (k == "--keep-dir") j.keep_dir = val(); else if (k == "--session") j.session = val();
+        else if (k == "--force-at") j.force_at = std::stol(val()); else if (k == "--force-back") j.force_back = std::stoi(val());
+        else if (k == "--test-break") j.test_break = val();
         else if (k == "--voices-dir") a.voices_dir = val(); else if (k == "--out-dir") a.out_dir = val(); else if (k == "--in-dir") a.in_dir = val();
         else if (k == "--host") a.host = val(); else if (k == "--port") a.port = std::stoi(val());
         else throw std::runtime_error("turboc: unknown argument " + k);
@@ -224,7 +244,15 @@ Args parse(int argc, char** argv) {
 
 void check_job(const Job& j) {
     if (j.force_tokens.empty() != j.force_latents.empty()) throw std::runtime_error("turboc: --force-tokens and --force-latents go together");
-    if (j.steps < 1 || j.steps > 100 || !(j.temperature > 0.f) || j.temperature > 5.f || !(j.top_p > 0.f) || j.top_p > 1.f || !(j.max_times > 0.f) || !(j.cfg > 0.f) || j.cfg > 20.f)
+    if (j.guards != "off" && j.guards != "live" && j.guards != "dry" && j.guards != "replay") throw std::runtime_error("turboc: the guards setting is off, live, dry or replay");
+    if (j.guards != "off" && !j.force_tokens.empty()) throw std::runtime_error("turboc: teacher forcing and the guards exclude each other");
+    for (auto& g : j.guards_off) {
+        static const char* known[] = {"floor", "gap", "lowband", "deadair", "music", "lead", "speech", "click", "dropout", "endcliff", "ast"};
+        bool okg = false; for (const char* k : known) okg = okg || g == k;
+        if (!okg) throw std::runtime_error("turboc: no such guard: " + g);
+    }
+    if (j.guards == "replay" && (j.force_at < 1 || j.force_back < 1)) throw std::runtime_error("turboc: replay needs --force-at STEP (1 or more) and --force-back STEPS");
+    if (j.steps < 1 || j.steps > 100 || !(j.temperature > 0.f) || j.temperature > 5.f || !(j.top_p > 0.0) || j.top_p > 1.0 || !(j.max_times > 0.f) || !(j.cfg > 0.f) || j.cfg > 20.f)
         throw std::runtime_error("turboc: a setting is out of range (steps 1-100, temperature (0, 5], top_p (0, 1], cfg (0, 20], max-times > 0)");
 }
 
@@ -257,7 +285,8 @@ struct Engine {
     bf16 *hbuf = nullptr, *cond = nullptr, *Ecur = nullptr, *lg = nullptr, *noise_b = nullptr, *lat = nullptr, *lat_s = nullptr, *audio = nullptr, *sem = nullptr, *ea = nullptr, *es = nullptr;
     float *noise = nullptr, *ud = nullptr, *z0 = nullptr;
     Buf<bf16> b_wav, b_part, b_mean, b_feats, b_vemb, b_E; Buf<float> b_z;
-    struct VMean { std::vector<uint16_t> mean; int frames = 0; }; std::map<std::string, VMean> voices_;   // each voice's encoder mean, by file identity
+    // each voice file's encoder mean, and the guards' statistics of the clip (floor and lead-in levels), by file identity
+    struct VMean { std::vector<uint16_t> mean; int frames = 0; std::string name; vvg::ClipFloor gfloor; vvg::ClipLead glead; }; std::map<std::string, VMean> voices_;
 
     template <class... A> void say(const char* fmt, A... x) const { if (!quiet) { fprintf(stderr, fmt, x...); fflush(stderr); } }
     const uint8_t* emb_row(int id) const { if (id < 0 || id >= emb->shape[0]) throw EngineError("turboc: token id out of range"); return emb->data + (size_t)id * H * 2; }
@@ -360,6 +389,8 @@ struct Engine {
         vv::Wav w = vv::read_wav(real);
         if (w.rate != 24000) throw std::runtime_error("turboc: " + path + " is " + std::to_string(w.rate) + " Hz; voice clips must be 24000 Hz (for example: ffmpeg -i in.wav -ar 24000 out.wav)");
         if (w.x.empty()) throw std::runtime_error("turboc: " + path + " holds no samples");
+        VMean v; { const size_t sl = path.rfind('/'); v.name = sl == std::string::npos ? path : path.substr(sl + 1); }
+        { const std::vector<float> nx = vvg::norm_voice(w.x); v.gfloor = vvg::clip_floor(nx); v.glead = vvg::clip_lead(nx); }   // as vv_rollback._load_voice hears the clip
         vv::db_normalize(w.x);
         const int n = (int)w.x.size(), F = (n + HOP - 1) / HOP;
         bind_aenc();
@@ -374,7 +405,7 @@ struct Engine {
             cu(cudaMemcpy(mean + (size_t)got * VAE, part, (size_t)to * VAE * sizeof(bf16), cudaMemcpyDeviceToDevice), "voice mean"); got += to;
         }
         if (got != F) throw EngineError("turboc: the encoder gave " + std::to_string(got) + " frames for " + std::to_string(n) + " samples, expected " + std::to_string(F));
-        VMean v; v.frames = F; v.mean.resize((size_t)F * VAE); cu(cudaMemcpy(v.mean.data(), mean, (size_t)F * VAE * 2, cudaMemcpyDeviceToHost), "voice mean");
+        v.frames = F; v.mean.resize((size_t)F * VAE); cu(cudaMemcpy(v.mean.data(), mean, (size_t)F * VAE * 2, cudaMemcpyDeviceToHost), "voice mean");
         ++r.voice_misses;
         if (voices_.size() >= 256) voices_.clear();
         return voices_[key] = std::move(v);
@@ -389,12 +420,13 @@ struct Engine {
             if ((int)a.voices.size() < probe.n_speakers) throw std::runtime_error("turboc: the script has " + std::to_string(probe.n_speakers) + " speakers but " + std::to_string(a.voices.size()) + " voice clips were given");
             if (a.voices.size() > 16) throw std::runtime_error("turboc: too many voice clips");
         }
-        // ---- voices: each clip alone at its own length through the acoustic encoder (once per file), then the job's noise
-        std::vector<const VMean*> vm; std::vector<int> frames; int fmax = 0;
+        // ---- voices: each clip alone at its own length through the acoustic encoder (once per file). Copies: encoding a later
+        // voice may empty the engine's table, and a guard's restart reads the means again.
+        std::vector<VMean> vm; std::vector<int> frames; int fmax = 0;
         {
             vvt::Prompt probe = vvt::build_prompt(tk, a.script, std::vector<int>(a.voices.size(), 1));
             const int used = std::min<int>((int)a.voices.size(), probe.n_speakers);   // voices beyond the script's speakers are not used, as in the processor
-            for (int v = 0; v < used; ++v) { vm.push_back(&voice(a.voices[v], res)); frames.push_back(vm.back()->frames); fmax = std::max(fmax, frames.back()); }
+            for (int v = 0; v < used; ++v) { vm.push_back(voice(a.voices[v], res)); frames.push_back(vm.back().frames); fmax = std::max(fmax, frames.back()); }
         }
         vvt::Prompt prompt = vvt::build_prompt(tk, a.script, frames);
         const int nv = (int)frames.size(), L = (int)prompt.ids.size(); res.prompt_tokens = L;
@@ -403,73 +435,152 @@ struct Engine {
         max_steps = std::max(1, std::min(max_steps, TAB - L - 1));
         Stream rng; rng.seed = a.seed;
         size_t vtot = 0; for (int f : frames) vtot += (size_t)f;
-        bf16* vemb = b_vemb.need(vtot * H, "voice embeddings");
-        if (nv) {
-            bf16* mean = b_mean.need((size_t)fmax * VAE, "voice mean"); bf16* feats = b_feats.need((size_t)fmax * VAE, "voice feats"); float* z = b_z.need((size_t)fmax * VAE, "voice noise");
-            size_t at = 0;
-            for (int v = 0; v < nv; ++v) {
-                const int F = frames[v];
-                cu(cudaMemcpy(mean, vm[v]->mean.data(), (size_t)F * VAE * 2, cudaMemcpyHostToDevice), "voice mean");
-                // vv_fast.row_sample: one scale per voice, then noise over [the longest voice's frames, vae_dim]
-                rng.draw(z0, 1, 0); rng.draw(z, fmax * VAE, 0);
-                k_voice_feats<<<GRID((size_t)F * VAE)>>>(mean, z, z0, fix_std / 0.8f, bias, scale, feats, F * VAE);
-                connect(CA, feats, vemb + at * H, F); at += F;
-                dump_dev(a.dump, "voice_mean_" + std::to_string(v) + ".bf16", mean, (size_t)F * VAE * 2); dump_dev(a.dump, "voice_feats_" + std::to_string(v) + ".bf16", feats, (size_t)F * VAE * 2);
-            }
-        }
-        if (!resident && aenc_bound) W.drop("model.acoustic_tokenizer.encoder.");   // a one-shot run does not need the encoder again (its network stays described but is not run)
-        cu(cudaDeviceSynchronize(), "voices");
-        const double t_voices = now();
-
-        // ---- the prompt's embeddings: the token table, with the voices' connector outputs at the masked positions
-        bf16* E = b_E.need((size_t)L * H, "prompt embeddings");
-        {
-            std::vector<uint8_t> h((size_t)L * H * 2, 0);
-            for (int i = 0; i < L; ++i) if (!prompt.speech_mask[i]) memcpy(&h[(size_t)i * H * 2], emb_row(prompt.ids[i]), (size_t)H * 2);
-            cu(cudaMemcpy(E, h.data(), h.size(), cudaMemcpyHostToDevice), "prompt embeddings");
-            int i = 0; size_t at = 0;
-            for (int v = 0; v < nv; ++v) {
-                while (i < L && !prompt.speech_mask[i]) ++i;
-                for (int f = 0; f < frames[v]; ++f) if (i + f >= L || !prompt.speech_mask[i + f]) throw EngineError("turboc: the prompt's voice positions do not match the clips");
-                cu(cudaMemcpy(E + (size_t)i * H, vemb + at * H, (size_t)frames[v] * H * sizeof(bf16), cudaMemcpyDeviceToDevice), "voice rows"); i += frames[v]; at += frames[v];
-            }
-            for (; i < L; ++i) if (prompt.speech_mask[i]) throw EngineError("turboc: more voice positions in the prompt than voice frames");
-        }
-        dump_dev(a.dump, "prompt_embeds.bf16", E, (size_t)L * H * 2);
-        if (!a.dump.empty()) { FILE* f = fopen((a.dump + "/prompt_ids.txt").c_str(), "w"); if (f) { for (int i = 0; i < L; ++i) fprintf(f, "%d %d\n", prompt.ids[i], (int)prompt.speech_mask[i]); fclose(f); } }
-
-        // ---- per-take state, all of it: both KV caches (their lengths), the conv states, the tables for this step count
         std::vector<int> f_tok; std::vector<uint16_t> f_lat; const bool forced = !a.force_tokens.empty();
         if (forced) {
             std::stringstream ss(vvt::slurp(a.force_tokens)); int t; while (ss >> t) f_tok.push_back(t);
             const std::string raw = vvt::slurp(a.force_latents); f_lat.resize(raw.size() / 2); memcpy(f_lat.data(), raw.data(), f_lat.size() * 2);
             max_steps = std::min<int>(max_steps, (int)f_tok.size());
         }
-        slab(0, L + 2, 0); slab(1, 2, 0);
-        Steps& st = tables(a.steps);
-        dec.reset(); senc.reset();
-        cu(cudaDeviceSynchronize(), "setup");
-        const double t_setup = now();
-        say("turboc: prompt %d tokens (%d voice frames in %d clips), up to %d steps; weights on the GPU %.2f GiB\n", L, (int)vtot, nv, max_steps, W.bytes / 1073741824.0);
 
-        // ---- prefill: the language model over the whole prompt
-        for (int o = 0; o < L; o += MAXR) {
-            const int T = std::min<int>(MAXR, L - o);
-            ok(vvn_lm_tokens(E + (size_t)o * H, hbuf, T, kP.data(), vP.data(), capP, o, o), "vvn_lm_tokens (prefill)");
-            if (o + T >= L) cu(cudaMemcpyAsync(cond, hbuf + (size_t)(T - 1) * H, (size_t)H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0), "last hidden");
+        // ---- the take's start: the job's noise on the voices, the prompt's embeddings, the prompt read; then all per-take state
+        // is in place (both KV caches' lengths, the conv states). A guard that restarts the take from 0 calls it again with a
+        // fresh stream: the reference draws the voice noise inside its prefill step, so a restart redraws it too.
+        double t_voices = 0, t_setup = 0, t_prefill = 0; int nP = 0, nN = 0; bool first = true, begun = false;
+        auto begin_take = [&]() {
+            bf16* vemb = b_vemb.need(vtot * H, "voice embeddings");
+            if (nv) {
+                bf16* mean = b_mean.need((size_t)fmax * VAE, "voice mean"); bf16* feats = b_feats.need((size_t)fmax * VAE, "voice feats"); float* z = b_z.need((size_t)fmax * VAE, "voice noise");
+                size_t at = 0;
+                for (int v = 0; v < nv; ++v) {
+                    const int F = frames[v];
+                    cu(cudaMemcpy(mean, vm[v].mean.data(), (size_t)F * VAE * 2, cudaMemcpyHostToDevice), "voice mean");
+                    // vv_fast.row_sample: one scale per voice, then noise over [the longest voice's frames, vae_dim]
+                    rng.draw(z0, 1, 0); rng.draw(z, fmax * VAE, 0);
+                    k_voice_feats<<<GRID((size_t)F * VAE)>>>(mean, z, z0, fix_std / 0.8f, bias, scale, feats, F * VAE);
+                    connect(CA, feats, vemb + at * H, F); at += F;
+                    if (!begun) { dump_dev(a.dump, "voice_mean_" + std::to_string(v) + ".bf16", mean, (size_t)F * VAE * 2); dump_dev(a.dump, "voice_feats_" + std::to_string(v) + ".bf16", feats, (size_t)F * VAE * 2); }
+                }
+            }
+            if (!begun) {
+                if (!resident && aenc_bound) W.drop("model.acoustic_tokenizer.encoder.");   // a one-shot run does not need the encoder again (its network stays described but is not run)
+                cu(cudaDeviceSynchronize(), "voices"); t_voices = now();
+            }
+            // the prompt's embeddings: the token table, with the voices' connector outputs at the masked positions
+            bf16* E = b_E.need((size_t)L * H, "prompt embeddings");
+            {
+                std::vector<uint8_t> h((size_t)L * H * 2, 0);
+                for (int i = 0; i < L; ++i) if (!prompt.speech_mask[i]) memcpy(&h[(size_t)i * H * 2], emb_row(prompt.ids[i]), (size_t)H * 2);
+                cu(cudaMemcpy(E, h.data(), h.size(), cudaMemcpyHostToDevice), "prompt embeddings");
+                int i = 0; size_t at = 0;
+                for (int v = 0; v < nv; ++v) {
+                    while (i < L && !prompt.speech_mask[i]) ++i;
+                    for (int f = 0; f < frames[v]; ++f) if (i + f >= L || !prompt.speech_mask[i + f]) throw EngineError("turboc: the prompt's voice positions do not match the clips");
+                    cu(cudaMemcpy(E + (size_t)i * H, vemb + at * H, (size_t)frames[v] * H * sizeof(bf16), cudaMemcpyDeviceToDevice), "voice rows"); i += frames[v]; at += frames[v];
+                }
+                for (; i < L; ++i) if (prompt.speech_mask[i]) throw EngineError("turboc: more voice positions in the prompt than voice frames");
+            }
+            if (!begun) {
+                dump_dev(a.dump, "prompt_embeds.bf16", E, (size_t)L * H * 2);
+                if (!a.dump.empty()) { FILE* f = fopen((a.dump + "/prompt_ids.txt").c_str(), "w"); if (f) { for (int i = 0; i < L; ++i) fprintf(f, "%d %d\n", prompt.ids[i], (int)prompt.speech_mask[i]); fclose(f); } }
+            }
+            slab(0, L + 2, 0); slab(1, 2, 0);
+            dec.reset(); senc.reset();
+            if (!begun) {
+                cu(cudaDeviceSynchronize(), "setup"); t_setup = now();
+                say("turboc: prompt %d tokens (%d voice frames in %d clips), up to %d steps; weights on the GPU %.2f GiB\n", L, (int)vtot, nv, max_steps, W.bytes / 1073741824.0);
+            }
+            // prefill: the language model over the whole prompt
+            for (int o = 0; o < L; o += MAXR) {
+                const int T = std::min<int>(MAXR, L - o);
+                ok(vvn_lm_tokens(E + (size_t)o * H, hbuf, T, kP.data(), vP.data(), capP, o, o), "vvn_lm_tokens (prefill)");
+                if (o + T >= L) cu(cudaMemcpyAsync(cond, hbuf + (size_t)(T - 1) * H, (size_t)H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0), "last hidden");
+            }
+            cu(cudaDeviceSynchronize(), "prefill");
+            if (!begun) { dump_dev(a.dump, "prefill_last.bf16", cond, (size_t)H * 2); t_prefill = now(); }
+            nP = L; nN = 0; first = true; begun = true;
+        };
+        Steps& st = tables(a.steps);
+        begin_take();
+
+        // ---- the guards (TurboC-2): a watcher over the audio as it is decoded (vv_guard.hpp), with examples/serve.py's settings
+        std::unique_ptr<vvg::Watch> watch;
+        if (a.guards != "off") {
+            watch.reset(new vvg::Watch()); vvg::Watch& w = *watch; w.init(); w.mode = a.guards; w.seed = a.seed; w.SAVE_EVERY = 2; w.BACK = 0.5;
+            w.force_at = a.force_at; w.force_back = a.force_back;
+            for (auto& g : a.guards_off) w.guards.erase(g);
+            std::vector<std::string> nm; std::vector<vvg::ClipFloor> cf; std::vector<vvg::ClipLead> cl;
+            for (auto& v : vm) { nm.push_back(v.name); cf.push_back(v.gfloor); cl.push_back(v.glead); }
+            w.set_limits(vvg::floor_limits_from(nm, cf, a.voice_floor), vvg::lead_limits_from(nm, cl, a.lead_limit));
+            if (!quiet) w.log = [](const std::string& m) { fprintf(stderr, "turboc guard:%s\n", m.c_str()); fflush(stderr); };
+            if (!a.keep_dir.empty()) { mkdir(a.keep_dir.c_str(), 0755); const std::string kd = a.keep_dir; w.keep = [kd](const std::string& name, const float* x, size_t n) { vv::write_wav16(kd + "/" + name, x, n, 24000); }; }
         }
-        cu(cudaDeviceSynchronize(), "prefill");
-        dump_dev(a.dump, "prefill_last.bf16", cond, (size_t)H * 2);
-        const double t_prefill = now();
+        // A snapshot is the loop state at the top of a step. The positive KV cache is append-only, so its length restores it; the
+        // negative one is started over at every speech_start (its slots are written again from 0), so its live part is copied
+        // aside there (negsegs) and kept while a held snapshot is older than that step.
+        struct SnapData { bool pre = false; int nP = 0, nN = 0, held = 0, held_n = 0, n_held = 0, n_frames = 0; size_t ntok = 0, npcm = 0; unsigned long long rs = 0, ro = 0; std::vector<uint16_t> hid; Net::State d, s; };
+        struct NegSeg { long step = 0; int n = 0; std::vector<uint16_t> kv; };
+        std::map<int, SnapData> snapd; std::vector<NegSeg> negsegs; int snap_next = 0; unsigned long long take_seed = a.seed;
+        auto prune = [&]() {
+            std::set<int> alive; long oldest = LONG_MAX; for (auto& x : watch->snaps) { alive.insert(x.id); oldest = std::min(oldest, x.step); }
+            for (auto it = snapd.begin(); it != snapd.end();) { if (!alive.count(it->first)) it = snapd.erase(it); else ++it; }
+            negsegs.erase(std::remove_if(negsegs.begin(), negsegs.end(), [&](const NegSeg& g) { return g.step < oldest; }), negsegs.end());
+        };
 
         // ---- the loop
-        int nP = L, nN = 0, held = 0, held_n = 0, n_frames = 0, n_held = 0; bool finished = false;
+        int held = 0, held_n = 0, n_frames = 0, n_held = 0; bool finished = false, stopped = false; long redone = 0;
         std::vector<int> tokens; std::vector<float> pcm; std::vector<float> last_chunk; std::vector<uint16_t> ab(HOP);
-        struct File { FILE* f = nullptr; ~File() { if (f) fclose(f); } } tf, lf;
+        struct File { FILE* f = nullptr; ~File() { if (f) fclose(f); } } tf, lf, sf, sa;
         if (!a.dump.empty()) { tf.f = fopen((a.dump + "/steps.txt").c_str(), "w"); lf.f = fopen((a.dump + "/latents.bf16").c_str(), "wb"); }
+        if (watch && !a.session.empty()) {   // for the decision test: what the watcher was given and what it answered, step by step
+            sf.f = fopen((a.session + ".txt").c_str(), "w"); sa.f = fopen((a.session + ".f32").c_str(), "wb");
+            if (!sf.f || !sa.f) throw std::runtime_error("turboc: cannot write the session log " + a.session);
+            fprintf(sf.f, "%s\n", watch->session_header().c_str());
+        }
         int cap2[2], n2[2], pos2[2], ks2[2] = {0, 0};
-        for (int step = 0; step < max_steps; ++step) {
-            if (step > 0) {   // positive and (speculative) negative rows take the same input
+        const long raw_cap = watch ? 8L * max_steps : (long)max_steps;   // with the guards, redone steps need room; the cap is on net progress
+        for (long step = 0; step < raw_cap; ++step) {
+            if (watch) {
+                const vvg::Cmd c = watch->tick(step);
+                if (sf.f) fprintf(sf.f, "T %ld %d %ld %d %llu\n", step, (int)c.kind, c.kind == vvg::Cmd::RESTORE ? c.snap.step : -1L, c.keep_rng ? 1 : 0, c.kind == vvg::Cmd::RESTORE && !c.keep_rng ? watch->fresh_seed() : 0ULL);
+                if (c.kind == vvg::Cmd::SAVE) {
+                    SnapData d; d.pre = first; d.ntok = tokens.size(); d.npcm = pcm.size();
+                    if (first) { d.rs = take_seed; d.ro = 0; }   // the start snapshot: the stream as it was before the voice noise
+                    else {
+                        d.rs = rng.seed; d.ro = rng.offset; d.nP = nP; d.nN = nN; d.held = held; d.held_n = held_n; d.n_held = n_held; d.n_frames = n_frames;
+                        d.hid.resize((size_t)3 * H);
+                        cu(cudaMemcpy(d.hid.data(), cond, (size_t)2 * H * 2, cudaMemcpyDeviceToHost), "snapshot");
+                        cu(cudaMemcpy(d.hid.data() + 2 * H, Ecur, (size_t)H * 2, cudaMemcpyDeviceToHost), "snapshot");
+                        dec.save(d.d); senc.save(d.s);
+                    }
+                    const int id = snap_next++; snapd[id] = std::move(d); watch->push(step, id); prune();
+                } else if (c.kind == vvg::Cmd::RESTORE) {
+                    const SnapData& d = snapd.at(c.snap.id);
+                    if (c.keep_rng) { if (a.test_break != "rng") { rng.seed = d.rs; rng.offset = d.ro; } } else { rng.seed = watch->fresh_seed(); rng.offset = 0; }
+                    tokens.resize(d.ntok); pcm.resize(d.npcm);
+                    if (d.pre) {   // from the start: fresh voice noise, the prompt read again
+                        take_seed = rng.seed; negsegs.clear(); held = held_n = n_held = n_frames = 0; last_chunk.clear();
+                        begin_take();
+                    } else {
+                        const NegSeg* g = nullptr; for (auto& x : negsegs) if (x.step >= c.snap.step) { g = &x; break; }
+                        if (g && a.test_break != "negseg") {   // a speech_start since the snapshot wrote over the negative cache from slot 0: put its slots back
+                            size_t o = 0;
+                            for (int i = 0; i < NL; ++i) for (void* b : {kN[i], vN[i]}) for (int h = 0; h < NKV; ++h) {
+                                cu(cudaMemcpy((bf16*)b + (size_t)h * capN * D, &g->kv[o], (size_t)g->n * D * sizeof(bf16), cudaMemcpyHostToDevice), "negative cache restore"); o += (size_t)g->n * D;
+                            }
+                        }
+                        const long from = c.snap.step;
+                        negsegs.erase(std::remove_if(negsegs.begin(), negsegs.end(), [&](const NegSeg& x) { return x.step >= from; }), negsegs.end());
+                        nP = d.nP; nN = d.nN; held = d.held; held_n = d.held_n; n_held = d.n_held; n_frames = d.n_frames;
+                        cu(cudaMemcpy(cond, d.hid.data(), (size_t)2 * H * 2, cudaMemcpyHostToDevice), "snapshot restore");
+                        cu(cudaMemcpy(Ecur, d.hid.data() + 2 * H, (size_t)H * 2, cudaMemcpyHostToDevice), "snapshot restore");
+                        if (a.test_break != "conv") { dec.load(d.d); senc.load(d.s); }
+                        if (pcm.size() >= (size_t)HOP) last_chunk.assign(pcm.end() - HOP, pcm.end()); else last_chunk.clear();
+                    }
+                    redone = watch->redone; prune();
+                } else if (c.kind == vvg::Cmd::STOP) { stopped = true; break; }
+                if (step - redone >= max_steps) break;
+            }
+            if (!first) {   // positive and (speculative) negative rows take the same input
                 if (nP + 1 > capP) slab(0, nP + 1, nP);
                 if (nN + 1 > capN) slab(1, nN + 1, nN);
                 cap2[0] = capP; cap2[1] = capN; n2[0] = nP; n2[1] = nN; pos2[0] = nP; pos2[1] = nN;
@@ -485,20 +596,37 @@ struct Engine {
             if (pick < 0) throw EngineError("turboc: the token probabilities at step " + std::to_string(step) + " are not a distribution");
             int tok = valid[pick]; bool was_held = false;
             if (forced) {   // record this step's own choice, continue with the other renderer's
-                if (tf.f) { fprintf(tf.f, "%d %d %.9g %d", step, tok, u, 0); for (int i = 0; i < NV; ++i) fprintf(tf.f, " %.9g", lf32[i]); fprintf(tf.f, "\n"); }
+                if (tf.f) { fprintf(tf.f, "%ld %d %.9g %d", step, tok, u, 0); for (int i = 0; i < NV; ++i) fprintf(tf.f, " %.9g", lf32[i]); fprintf(tf.f, "\n"); }
                 tok = f_tok[step];
                 if (std::find(valid.begin(), valid.end(), tok) == valid.end()) throw std::runtime_error("turboc: a forced token is not a valid token");
-            } else if (a.tail_hold) {   // vv_fast: a speech_end while the last 20 ms are still loud becomes one more frame
+            } else if (a.tail_hold || watch) {
+                // vv_fast: a speech_end while the last 20 ms are still loud becomes one more frame. With the guards, a take that
+                // would end on a cliff is held one step too, so the next check can roll it back (vv_rollback's end-cliff guard);
+                // only a tail-loud hold counts against the tail budget.
                 if (tok != tk.speech_end) held = 0;
-                else if (held < 6 && held_n < 18 && !last_chunk.empty() && vv::tail_loud(last_chunk.data(), (int)last_chunk.size())) { tok = tk.speech_diffusion; ++held; ++held_n; ++n_held; was_held = true; }
+                else {
+                    const bool tl = a.tail_hold && held < 6 && held_n < 18 && !last_chunk.empty() && vv::tail_loud(last_chunk.data(), (int)last_chunk.size());
+                    bool ec = false;
+                    if (!tl && watch && !pcm.empty()) { ec = watch->end_cliff(); if (sf.f) fprintf(sf.f, "E %ld %d\n", step, ec ? 1 : 0); }
+                    if (tl || ec) { tok = tk.speech_diffusion; if (tl) { ++held; ++held_n; ++n_held; was_held = true; } }
+                }
             }
             tokens.push_back(tok);
-            if (tf.f && !forced) { fprintf(tf.f, "%d %d %.9g %d", step, tok, u, was_held ? 1 : 0); for (int i = 0; i < NV; ++i) fprintf(tf.f, " %.9g", lf32[i]); fprintf(tf.f, "\n"); }
+            if (tf.f && !forced) { fprintf(tf.f, "%ld %d %.9g %d", step, tok, u, was_held ? 1 : 0); for (int i = 0; i < NV; ++i) fprintf(tf.f, " %.9g", lf32[i]); fprintf(tf.f, "\n"); }
             if (tok == tk.eos) { finished = true; break; }
             if (tok == tk.speech_end) { dec.zero(); senc.zero(); }
-            if (tok == tk.speech_start) nN = 0;   // the negative side starts over: nothing before is visible again
+            if (tok == tk.speech_start) {   // the negative side starts over: nothing before is visible again
+                if (watch && nN > 0) {
+                    NegSeg g; g.step = step; g.n = nN; g.kv.resize((size_t)NL * 2 * NKV * nN * D); size_t o = 0;
+                    for (int i = 0; i < NL; ++i) for (void* b : {kN[i], vN[i]}) for (int h = 0; h < NKV; ++h) {
+                        cu(cudaMemcpy(&g.kv[o], (bf16*)b + (size_t)h * capN * D, (size_t)nN * D * sizeof(bf16), cudaMemcpyDeviceToHost), "negative cache save"); o += (size_t)nN * D;
+                    }
+                    negsegs.push_back(std::move(g));
+                }
+                nN = 0;
+            }
             if (tok == tk.speech_diffusion) {
-                if (step == 0) {   // the negative side's first token (speech_start, alone): there was no merged step to carry it
+                if (first) {   // the negative side's first token (speech_start, alone): there was no merged step to carry it
                     ok(vvn_lm_tokens(Wv + (size_t)i_start * H, cond + H, 1, kN.data(), vN.data(), capN, 0, 0), "vvn_lm_tokens (negative)");
                 }
                 nN += 1;
@@ -517,20 +645,24 @@ struct Engine {
                 cu(cudaMemcpy(ab.data(), audio, (size_t)HOP * 2, cudaMemcpyDeviceToHost), "audio");
                 last_chunk.resize(HOP); for (int i = 0; i < HOP; ++i) last_chunk[i] = bf16_to_f32(ab[i]);
                 pcm.insert(pcm.end(), last_chunk.begin(), last_chunk.end()); ++n_frames;
+                if (watch) { watch->append(last_chunk.data(), HOP); if (sa.f) fwrite(last_chunk.data(), 4, HOP, sa.f); if (sf.f) fprintf(sf.f, "A %ld %d\n", step, HOP); }
             } else {
                 const int ti = (int)(std::find(valid.begin(), valid.end(), tok) - valid.begin());
                 cu(cudaMemcpyAsync(Ecur, Wv + (size_t)ti * H, (size_t)H * sizeof(bf16), cudaMemcpyDeviceToDevice, 0), "token embedding");
             }
+            first = false;
         }
         cu(cudaDeviceSynchronize(), "loop");
         const double t_loop = now();
-        res.steps = (int)tokens.size(); res.frames = n_frames; res.tail_held = n_held; res.finished = finished || forced;
+        res.steps = (int)tokens.size(); res.frames = n_frames; res.tail_held = n_held; res.finished = finished || forced || stopped;
         res.voices_s = t_voices - t_start; res.prefill_s = t_prefill - t_setup; res.loop_s = t_loop - t_prefill;
+        if (watch) { res.guard = watch->report_json(); res.rollbacks = watch->rollbacks; if (sf.f) fprintf(sf.f, "R %s\n", res.guard.c_str()); }
         if (pcm.empty()) throw NoAudio("no audio: the model produced no speech for this job; nothing was written");
         vv::write_wav16(a.out, pcm.data(), pcm.size(), 24000);
         if (!a.dump.empty()) { FILE* f = fopen((a.dump + "/audio.f32").c_str(), "wb"); if (f) { fwrite(pcm.data(), 4, pcm.size(), f); fclose(f); } }
         res.audio_s = pcm.size() / 24000.0; res.total_s = now() - t_start; ++renders;
         say("turboc: %d steps, %d frames, %.2f s of audio%s%s\n", res.steps, n_frames, res.audio_s, res.finished ? "" : " (STEP CAP reached: the take may be cut short)", n_held ? " (tail hold used)" : "");
+        if (watch) say("turboc: guards %s: %d rollbacks, %ld steps redone, %d issues left%s\n", a.guards.c_str(), watch->rollbacks, redone, (int)watch->issues.size(), stopped ? " (STOPPED by the speech guard)" : "");
         say("turboc: voices %.2f s (%d encoded), setup %.2f s, prefill %.2f s, loop %.2f s (%.1f ms per step, %.3f s per second of audio); render %.2f s\n",
             res.voices_s, res.voice_misses, t_setup - t_voices, res.prefill_s, res.loop_s, 1000.0 * res.loop_s / std::max(res.steps, 1), res.loop_s / res.audio_s, res.total_s);
         return res;
@@ -644,9 +776,23 @@ int serve(Engine& eng, const Args& a) {
                 if (j.kind != vvt::Json::Obj) throw std::runtime_error("the body must be a JSON object");
                 auto num = [&](const char* k, double lo, double hi, double def) { const vvt::Json* v = j.get(k); if (!v || v->kind == vvt::Json::Null) return def; if (v->kind != vvt::Json::Num || !(v->num >= lo) || !(v->num <= hi)) throw std::runtime_error(std::string("\"") + k + "\" is not a number in range"); return v->num; };
                 auto truthy = [&](const char* k) { const vvt::Json* v = j.get(k); return v && ((v->kind == vvt::Json::Bool && v->b) || v->kind == vvt::Json::Arr || v->kind == vvt::Json::Obj || v->kind == vvt::Json::Str); };
-                if (truthy("autocorrect") || truthy("heal")) throw std::runtime_error("TurboC-1 has no guards: send \"autocorrect\": false (or leave it out)");
+                if (truthy("heal")) throw std::runtime_error("\"heal\" is not in this build: send \"heal\": false (or leave it out)");
+                if (truthy("ast")) throw std::runtime_error("the AST music guard is not in this build: send \"ast\": false (or leave it out)");
                 if (truthy("names")) throw std::runtime_error("\"names\" is not supported: write the script as 'Speaker N: text' lines");
-                Job job; const vvt::Json *t = j.get("text"), *sc = j.get("script"), *sp = j.get("speakers"), *out = j.get("out"), *ds = j.get("do_sample");
+                Job job; job.guards = a.job.guards; job.guards_off = a.job.guards_off; job.voice_floor = a.job.voice_floor; job.lead_limit = a.job.lead_limit;
+                {   // the guards, with examples/serve.py's field names
+                    const vvt::Json *ac = j.get("autocorrect"), *go = j.get("guards_off"), *vf = j.get("voice_floor"), *ll = j.get("lead_limit"), *vl = j.get("voice_lead");
+                    if (ac && ac->kind == vvt::Json::Bool) job.guards = ac->b ? "live" : "off"; else if (ac && ac->kind != vvt::Json::Null) throw std::runtime_error("\"autocorrect\" must be true or false");
+                    if (go && go->kind != vvt::Json::Null) {
+                        if (go->kind != vvt::Json::Arr) throw std::runtime_error("\"guards_off\" must be a list of strings");
+                        job.guards_off.clear(); for (auto& g : go->arr) { if (g.kind != vvt::Json::Str) throw std::runtime_error("\"guards_off\" must be a list of strings"); job.guards_off.push_back(g.str); }
+                    }
+                    if (vf && vf->kind == vvt::Json::Bool) job.voice_floor = vf->b; else if (vf && vf->kind != vvt::Json::Null) throw std::runtime_error("\"voice_floor\" must be true or false");
+                    if (vl && vl->kind == vvt::Json::Bool) job.lead_limit = vl->b ? "8" : "strict";
+                    if (ll && ll->kind == vvt::Json::Str) job.lead_limit = ll->str; else if (ll && ll->kind == vvt::Json::Num) { char nb[64]; snprintf(nb, sizeof nb, "%.17g", ll->num); job.lead_limit = nb; }
+                    else if (ll && ll->kind != vvt::Json::Null) throw std::runtime_error("\"lead_limit\" must be \"strict\", \"off\" or a margin in dB");
+                }
+                const vvt::Json *t = j.get("text"), *sc = j.get("script"), *sp = j.get("speakers"), *out = j.get("out"), *ds = j.get("do_sample");
                 if ((t != nullptr) == (sc != nullptr)) throw std::runtime_error("send exactly one of \"text\" and \"script\"");
                 if (t) { if (t->kind != vvt::Json::Str) throw std::runtime_error("\"text\" must be a string"); job.script = t->str; }
                 else { if (sc->kind != vvt::Json::Str) throw std::runtime_error("\"script\" must be a path"); if (iroot.empty()) throw std::runtime_error("this server was started without --in-dir: send \"text\""); job.script = vvt::slurp(confined(sc->str, iroot, "script", true)); }
@@ -658,15 +804,15 @@ int serve(Engine& eng, const Args& a) {
                 const vvt::Json* sd = j.get("seed");
                 if (sd && sd->kind != vvt::Json::Null) job.seed = (unsigned long long)num("seed", 0, 9007199254740992.0, 0);
                 else { unsigned char b[3] = {1, 2, 3}; FILE* f = fopen("/dev/urandom", "rb"); if (f) { if (fread(b, 1, 3, f) != 3) b[0] = (unsigned char)time(nullptr); fclose(f); } job.seed = (((unsigned)b[0] << 16) | ((unsigned)b[1] << 8) | b[2]) % 900000 + 100000; }
-                job.cfg = (float)num("cfg", 1e-6, 20, job.cfg); job.temperature = (float)num("temperature", 1e-6, 5, job.temperature); job.top_p = (float)num("top_p", 1e-6, 1, job.top_p);
+                job.cfg = (float)num("cfg", 1e-6, 20, job.cfg); job.temperature = (float)num("temperature", 1e-6, 5, job.temperature); job.top_p = num("top_p", 1e-6, 1, job.top_p);
                 job.steps = (int)num("steps", 1, 100, a.job.steps);
                 if (ds && ds->kind == vvt::Json::Bool && !ds->b) job.greedy = true;
                 std::string body;
                 try {
                     const Result r = eng.render(job); char nb[512];
-                    snprintf(nb, sizeof nb, ", \"audio_s\": %.1f, \"render_s\": %.2f, \"seed\": %llu, \"capped\": %s, \"tail\": %d, \"steps\": %d, \"frames\": %d, \"prompt_tokens\": %d, \"voices_encoded\": %d, \"guard\": null, \"engine\": \"turboc-1\"}",
-                             r.audio_s, r.total_s, job.seed, r.finished ? "false" : "true", r.tail_held, r.steps, r.frames, r.prompt_tokens, r.voice_misses);
-                    body = "{\"out\": " + jstr(out->str) + nb;
+                    snprintf(nb, sizeof nb, ", \"audio_s\": %.1f, \"render_s\": %.2f, \"seed\": %llu, \"capped\": %s, \"tail\": %d, \"steps\": %d, \"frames\": %d, \"prompt_tokens\": %d, \"voices_encoded\": %d, \"rollbacks\": %d, \"engine\": \"turboc\", \"guard\": ",
+                             r.audio_s, r.total_s, job.seed, r.finished ? "false" : "true", r.tail_held, r.steps, r.frames, r.prompt_tokens, r.voice_misses, r.rollbacks);
+                    body = "{\"out\": " + jstr(out->str) + nb + (r.guard.empty() ? std::string("null") : r.guard) + "}";
                 } catch (const NoAudio& e) {   // as serve.py: no file for this job, and an older file at that path must not be read as this take
                     remove(job.out.c_str());
                     body = "{\"error\": " + jstr(e.what()) + ", \"out\": null, \"audio_s\": 0.0, \"seed\": " + std::to_string(job.seed) + ", \"engine\": \"turboc-1\"}";
@@ -692,8 +838,9 @@ int main(int argc, char** argv) {
         if (a.serve) return serve(eng, a);
         const Result r = eng.render(a.job);
         if (!a.quiet) fprintf(stderr, "turboc: model load %.2f s; whole run %.2f s\n", eng.load_s, now() - t0);
-        printf("{\"out\": \"%s\", \"steps\": %d, \"frames\": %d, \"audio_s\": %.3f, \"finished\": %s, \"tail_held\": %d, \"prompt_tokens\": %d, \"loop_s\": %.3f, \"ms_per_step\": %.2f, \"prefill_s\": %.3f, \"voices_s\": %.3f, \"load_s\": %.3f, \"total_s\": %.3f}\n",
-               a.job.out.c_str(), r.steps, r.frames, r.audio_s, r.finished ? "true" : "false", r.tail_held, r.prompt_tokens, r.loop_s, 1000.0 * r.loop_s / std::max(r.steps, 1), r.prefill_s, r.voices_s, eng.load_s, now() - t0);
+        printf("{\"out\": \"%s\", \"steps\": %d, \"frames\": %d, \"audio_s\": %.3f, \"finished\": %s, \"tail_held\": %d, \"prompt_tokens\": %d, \"loop_s\": %.3f, \"ms_per_step\": %.2f, \"prefill_s\": %.3f, \"voices_s\": %.3f, \"load_s\": %.3f, \"total_s\": %.3f, \"rollbacks\": %d, \"guard\": %s}\n",
+               a.job.out.c_str(), r.steps, r.frames, r.audio_s, r.finished ? "true" : "false", r.tail_held, r.prompt_tokens, r.loop_s, 1000.0 * r.loop_s / std::max(r.steps, 1), r.prefill_s, r.voices_s, eng.load_s, now() - t0,
+               r.rollbacks, r.guard.empty() ? "null" : r.guard.c_str());
         return r.finished ? 0 : 3;
     } catch (const std::exception& e) {
         fprintf(stderr, "%s\n", e.what());

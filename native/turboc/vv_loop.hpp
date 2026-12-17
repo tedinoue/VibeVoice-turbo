@@ -27,14 +27,16 @@ inline void softmax_f32(const float* x, float* p, int n) {
 // logits[n]: the valid tokens' logits in ascending token-id order (the order of the vocabulary, which the cumulative sum
 // follows). u: uniform on [0, 1). do_sample false: the largest logit (the first of equals). Returns the index of the token,
 // or -1 when the logits are not a distribution (a NaN, +inf, or nothing finite).
-inline int sample_token(const float* logits, int n, bool do_sample, float temperature, float top_p, float u) {
+// top_p is a double because the reference keeps it as one: transformers computes 1 - top_p in float64 and torch then compares
+// in float32, so the threshold is float32(1 - top_p). 1 - float32(top_p) is another number (0.95: 0.0500000119 against 0.0500000007).
+inline int sample_token(const float* logits, int n, bool do_sample, float temperature, double top_p, float u) {
     const int MAXN = 16;
     if (n < 1 || n > MAXN) return -1;
     float s[MAXN], p[MAXN];
     for (int i = 0; i < n; ++i) { if (std::isnan(logits[i]) || logits[i] == INFINITY) return -1; s[i] = logits[i]; }
     if (!do_sample) { int b = 0; for (int i = 1; i < n; ++i) if (s[i] > s[b]) b = i; return std::isfinite(s[b]) ? b : -1; }
     if (temperature != 1.0f) for (int i = 0; i < n; ++i) s[i] = s[i] / temperature;
-    if (top_p < 1.0f) {
+    if (top_p < 1.0) {
         // ascending by score; a token goes while the cumulative probability up to and including it is <= 1 - top_p;
         // the most probable token always stays
         int ord[MAXN];
@@ -43,7 +45,7 @@ inline int sample_token(const float* logits, int n, bool do_sample, float temper
         float sp[MAXN], srt[MAXN];
         for (int i = 0; i < n; ++i) srt[i] = s[ord[i]];
         softmax_f32(srt, sp, n);
-        const float thr = (float)(1.0 - (double)top_p);
+        const float thr = (float)(1.0 - top_p);
         float cum = 0.f;
         for (int k = 0; k < n - 1; ++k) { cum += sp[k]; if (cum <= thr) s[ord[k]] = -INFINITY; }
     }

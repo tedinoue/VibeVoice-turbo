@@ -353,7 +353,8 @@ __global__ void k_torch_rand(float* __restrict__ out, int numel, unsigned long l
         const float v[4] = {r.x, r.y, r.z, r.w};
         for (int ii = 0; ii < 4; ++ii) {
             const int l = li + stride * ii;
-            if (l < numel) out[l] = kind == 0 ? v[ii] : (v[ii] == 1.0f ? 0.0f : v[ii]);
+            // normal: torch stores value * std + mean (std 1, mean 0), which turns an exact -0.0 into +0.0
+            if (l < numel) out[l] = kind == 0 ? v[ii] * 1.0f + 0.0f : (v[ii] == 1.0f ? 0.0f : v[ii]);
         }
     }
 }
@@ -613,10 +614,10 @@ int vvn_torch_rand(float* out, int numel, unsigned long long seed, unsigned long
 }
 
 // Host arithmetic of the loop (native/turboc/vv_loop.hpp), exported for the tests.
-int vvn_sample_token(const float* logits, int n, int do_sample, float temperature, float top_p, float u) {
+int vvn_sample_token(const float* logits, int n, int do_sample, float temperature, double top_p, float u) {
     return vv::sample_token(logits, n, do_sample != 0, temperature, top_p, u);
 }
-int vvn_sample_tokens(const float* logits, int rows, int n, int do_sample, float temperature, float top_p, const float* u, int* out) {
+int vvn_sample_tokens(const float* logits, int rows, int n, int do_sample, float temperature, double top_p, const float* u, int* out) {
     for (int r = 0; r < rows; ++r) out[r] = vv::sample_token(logits + (size_t)r * n, n, do_sample != 0, temperature, top_p, u[r]);
     return 0;
 }

@@ -47,6 +47,26 @@ int main(int argc, char** argv) {
                 else { vvg::Voice v; const size_t p = a.rfind('/'); v.name = p == std::string::npos ? a : a.substr(p + 1); v.x = load24k(a); vs.push_back(v); }
             }
             printf("{\"floor\": %s, \"lead\": %s}\n", vvg::floor_limits(vs, on, margin).json().c_str(), vvg::lead_limits(vs, lead).json().c_str());
+        } else if (cmd == "live") {
+            // guard_cli live BAD.wav GOOD.wav --session PREFIX [--cure-after N] [--seed S] [--floor L1,L2] [--lead strict|off|DB-limit] [--guards a,b] [--mode live|dry]
+            vvg::Watch w; w.mode = "live"; w.SAVE_EVERY = 2; w.BACK = 0.5; std::vector<std::string> files; std::string session; int cure = 1 << 30;
+            for (int i = 2; i < argc; ++i) {
+                const std::string a = argv[i];
+                if (a == "--guards" && i + 1 < argc) { w.guards.clear(); std::stringstream ss(argv[++i]); std::string g; while (std::getline(ss, g, ',')) if (!g.empty()) w.guards.insert(g); }
+                else if (a == "--floor" && i + 1 < argc) { double l1, l2; if (sscanf(argv[++i], "%lf,%lf", &l1, &l2) != 2) throw std::runtime_error("guard_cli: --floor L1,L2"); w.FLOOR1 = l1; w.FLOOR2 = l2; w.floor.limit_db[0] = l1; w.floor.limit_db[1] = l2; }
+                else if (a == "--lead" && i + 1 < argc) { const std::string v = argv[++i]; if (v == "off") { w.LEAD_LIMIT = vvg::OptD(); w.lead.limit_db = vvg::OptD(); w.lead.mode = "off"; w.lead.applied = "off"; } else if (v != "strict") { w.LEAD_LIMIT = vvg::OptD(atof(v.c_str())); w.lead.limit_db = w.LEAD_LIMIT; } }
+                else if (a == "--session" && i + 1 < argc) session = argv[++i];
+                else if (a == "--cure-after" && i + 1 < argc) cure = atoi(argv[++i]);
+                else if (a == "--seed" && i + 1 < argc) w.seed = strtoull(argv[++i], nullptr, 10);
+                else if (a == "--mode" && i + 1 < argc) w.mode = argv[++i];
+                else files.push_back(a);
+            }
+            if (files.size() != 2 || session.empty()) throw std::runtime_error("guard_cli live BAD.wav GOOD.wav --session PREFIX ...");
+            const std::vector<float> bad = load24k(files[0]); std::vector<float> good = load24k(files[1]); good.resize(bad.size(), 0.f);
+            FILE* t = fopen((session + ".txt").c_str(), "w"); FILE* f = fopen((session + ".f32").c_str(), "wb");
+            if (!t || !f) throw std::runtime_error("guard_cli: cannot write " + session);
+            vvg::simulate(w, bad, good, cure, t, f); fclose(t); fclose(f);
+            printf("%s\n", w.report_json().c_str());
         } else throw std::runtime_error("guard_cli: unknown command " + cmd);
         return 0;
     } catch (const std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
