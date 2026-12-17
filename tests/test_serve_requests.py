@@ -21,6 +21,11 @@ HTTP socket on 127.0.0.1. The stub renderer calls the real parse() on every job 
                   each linear rule against its regex over every string of a small alphabet; a speaker number outside the
                   voices is now refused (the old code took Speaker 0 as the LAST voice and raised IndexError for a number
                   past the end). Timing at 16,000 spaces in one turn.
+  N  no audio    render_batch's result loop (and save_row, where serve.py has it) is taken out of serve.py with `ast` and run with a stub
+                  processor: a batch whose row 1 (or row 0, or every row) has no audio (None, which is what upstream returns for a row with no audio
+                  chunks; also an empty tensor) still returns one result per row; that row's result has an "error" text, "out" None and
+                  "audio_s" 0.0, and no file is written for it; the other rows are written and reported as before (same keys and values as the
+                  version before the fix: the loop of that version is run on the same rows for the keys and values of a row with audio).
 Run:  python tests/test_serve_requests.py
 """
 import ast, http.client, importlib.util, io, itertools, json, os, random, re, socket, sys, tempfile, threading, time
@@ -360,6 +365,69 @@ for nm, txt in (("colons", "Speaker 1: " + "a : " * 40000), ("commas", "Speaker 
     check(f"P7 parse() of a {len(txt)}-character script of {nm}", dt < 3.0, f"{dt:.3f} s")
 check("P8 a script over MAX_TEXT characters: 400; one of exactly MAX_TEXT: 200",
       status(post("/render", dict(GOOD, text="Speaker 1: " + "a" * MAXT))) == 400 and status(post("/render", dict(GOOD, text="Speaker 1: " + "a" * (MAXT - 11)))) == 200, f"MAX_TEXT {MAXT}")
+
+# ---- N: a row with no audio (the result loop of render_batch, extracted with ast; a stub processor writes a file per saved row)
+class Aud:   # a stand-in for the audio tensor of a row: .shape[-1] samples (also .numel())
+    def __init__(self, n): self.shape = (n,); self._n = n
+    def numel(self): return self._n
+class StubProc:
+    saved = []
+    def save_audio(self, sp, output_path=None):
+        if sp is None: raise AttributeError("'NoneType' object has no attribute 'shape'")   # what the real processor's save_audio does with None
+        with open(output_path, "wb") as f: f.write(b"RIFFstub")
+        self.saved.append(output_path)
+_rb = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "render_batch")
+_loop = next(n for n in ast.walk(_rb) if isinstance(n, ast.For) and "zip(jobs, P, sps)" in ast.unparse(n.iter))
+_fn = ast.FunctionDef(name="result_loop", args=ast.arguments(posonlyargs=[], args=[ast.arg(x) for x in ("jobs", "P", "sps", "gen_s", "heal_s", "ac", "rep", "tl", "capped", "row_seed", "rows_on", "seed")], kwonlyargs=[], kw_defaults=[], defaults=[]),
+                      body=[ast.parse("res = []").body[0], _loop, ast.parse("return res").body[0]], decorator_list=[])
+_ns = dict(os=os, proc=StubProc(), print=quiet_print, settings=settings)
+_sr = next((n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "save_row"), None)
+_mod = ast.Module([n for n in (_sr, _fn) if n is not None], type_ignores=[]); ast.fix_missing_locations(_mod)
+exec(compile(_mod, "serve_result_loop", "exec"), _ns)
+def run_loop(auds, tag):
+    jobs = [{"out": f"{tag}_{i}.wav", "_out": os.path.join(OUT, f"{tag}_{i}.wav")} for i in range(len(auds))]
+    P = [(f"Speaker 1: row {i} words here", ["v"], 1) for i in range(len(auds))]; n = len(auds)
+    res = _ns["result_loop"](jobs, P, auds, 1.0, [0.0] * n, False, [None] * n, [{"held": 0}] * n, [False] * n, list(range(5, 5 + n)), True, 99)
+    return jobs, res
+def exists(tag, i): return os.path.exists(os.path.join(OUT, f"{tag}_{i}.wav"))
+KEYS = {"turns", "words", "render_s", "audio_s", "out", "tail", "capped", "seed"}
+jobs_, res = run_loop([Aud(48000), Aud(72000)], "n0")
+print("N0 results JSON:", json.dumps(res), flush=True)
+check("N0 rows with audio: result keys and values as before the fix", [set(r) for r in res] == [KEYS, KEYS] and [(r["audio_s"], r["out"], r["seed"], r["turns"], r["words"], r["render_s"]) for r in res] == [(2.0, "n0_0.wav", 5, 1, 6, 1.0), (3.0, "n0_1.wav", 6, 1, 6, 1.0)] and exists("n0", 0) and exists("n0", 1), str(res))
+try: jobs_, res = run_loop([Aud(48000), None], "n1"); err = None
+except Exception as e: res, err = None, f"{type(e).__name__}: {e}"
+check("N1 a batch whose row 1 has no audio (None) returns normally", err is None, str(err))
+if res is not None:
+    check("N1 one result per row", len(res) == 2, str(len(res)))
+    check("N1 row 1: \"error\" text, \"out\" None, \"audio_s\" 0.0", isinstance(res[1].get("error"), str) and res[1]["error"] and res[1]["out"] is None and res[1]["audio_s"] == 0.0, str(res[1]))
+    check("N1 row 1: no file written", not exists("n1", 1), "")
+    check("N1 row 0: written, same keys and values as a row with audio (no \"error\" key)", set(res[0]) == KEYS and res[0]["audio_s"] == 2.0 and res[0]["out"] == "n1_0.wav" and exists("n1", 0), str(res[0]))
+    check("N1 row 1 keeps its other fields (turns, words, seed, tail, capped)", all(k in res[1] for k in ("turns", "words", "tail", "capped", "seed")) and res[1]["seed"] == 6, str(res[1]))
+try: jobs_, res = run_loop([None, Aud(24000)], "n2"); err = None
+except Exception as e: res, err = None, f"{type(e).__name__}: {e}"
+check("N2 row 0 has no audio: returns normally; row 0 error and no file; row 1 written", err is None and res is not None and len(res) == 2 and bool(res[0].get("error")) and res[0]["out"] is None and res[0]["audio_s"] == 0.0 and not exists("n2", 0) and res[1]["out"] == "n2_1.wav" and exists("n2", 1), str(err or res))
+try: jobs_, res = run_loop([None, None, Aud(24000)], "n3"); err = None
+except Exception as e: res, err = None, f"{type(e).__name__}: {e}"
+check("N3 two of three rows have no audio: three results, the third written", err is None and res is not None and len(res) == 3 and [bool(r.get("error")) for r in res] == [True, True, False] and not exists("n3", 0) and not exists("n3", 1) and exists("n3", 2), str(err or res))
+try: jobs_, res = run_loop([Aud(0), Aud(24000)], "n4"); err = None
+except Exception as e: res, err = None, f"{type(e).__name__}: {e}"
+check("N4 an empty tensor (0 samples) is treated as no audio, no file", err is None and res is not None and bool(res[0].get("error")) and res[0]["audio_s"] == 0.0 and res[0]["out"] is None and not exists("n4", 0) and exists("n4", 1), str(err or res))
+
+# N5/N6: a file already at the no-audio job's "out" path (it is removed; if the removal fails with an OSError the call still returns every result, and the error text says so)
+def run_loop_stale(auds, tag, stale):
+    jobs = [{"out": f"{tag}_{i}.wav", "_out": os.path.join(OUT, f"{tag}_{i}.wav")} for i in range(len(auds))]
+    for i in stale:
+        if os.path.exists(jobs[i]["_out"]) and os.path.isdir(jobs[i]["_out"]): continue
+        with open(jobs[i]["_out"], "wb") as f: f.write(b"OLDTAKE")
+    n = len(auds); P = [(f"Speaker 1: row {i} words here", ["v"], 1) for i in range(n)]
+    return jobs, _ns["result_loop"](jobs, P, auds, 1.0, [0.0] * n, False, [None] * n, [{"held": 0}] * n, [False] * n, list(range(5, 5 + n)), True, 99)
+try: jobs_, res = run_loop_stale([Aud(24000), None], "n5", [1]); err = None
+except Exception as e: res, err = None, f"{type(e).__name__}: {e}"
+check("N5 no-audio row 1 with an older file at its path: the older file is removed, row 1 has the error and out None, row 0 is written", err is None and res is not None and not exists("n5", 1) and bool(res[1].get("error")) and res[1]["out"] is None and exists("n5", 0), str(err or res[1]))
+os.makedirs(os.path.join(OUT, "n6_1.wav"), exist_ok=True)   # a path that cannot be removed with os.remove (a directory): an OSError that is not FileNotFoundError
+try: jobs_, res = run_loop_stale([Aud(24000), None, Aud(24000)], "n6", [1]); err = None
+except Exception as e: res, err = None, f"{type(e).__name__}: {e}"
+check("N6 the older file cannot be removed (OSError): all 3 results returned, row 1's error says the older file could not be removed, the other rows written", err is None and res is not None and len(res) == 3 and "could not be removed" in str(res[1].get("error", "")) and res[1]["out"] is None and res[1]["audio_s"] == 0.0 and exists("n6", 0) and exists("n6", 2), str(err or res[1]))
 
 srv.shutdown()
 fails = [k for k, v in checks.items() if not v]

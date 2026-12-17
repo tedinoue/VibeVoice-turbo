@@ -299,9 +299,12 @@ other column. Every caller sees the same shape and the same choice.
 **What it removes.** Upstream re-encodes every reference voice through the acoustic tokenizer on every request.
 
 **How.** The converter encodes each voice once, **alone, at its exact length**, and stores the tokenizer's mean latent
-(`[frames, 64]` bf16, about 29 KB per 30 s of voice). The key is a sha256 of the voice as the model sees it
-(dB-normalized, bf16, zero-filled to whole 3200-sample frames), so a changed voice file gets a new key and a stale
-entry is never used. At render time `install()` replaces the model's `_process_speech_inputs` (audio path) with a
+(`[frames, 64]` bf16, about 29 KB per 30 s of voice). The key is a sha256 of two things: a fingerprint of the
+tokenizer's encoder weights, and the voice as the model sees it (dB-normalized, bf16, zero-filled to whole 3200-sample
+frames). So a changed voice file gets a new key and a stale entry is never used, and VibeVoice-7B and VibeVoice-1.5B,
+whose tokenizer weights differ, keep separate entries in a shared cache directory. Entries written by a version
+without the fingerprint are never looked up; their voices are encoded again on first use, and the old files can be
+deleted. At render time `install()` replaces the model's `_process_speech_inputs` (audio path) with a
 cache lookup. The per-request noise (`mean + std * randn`, `gaussian`, `fix_std` 0.5) is still drawn at render time,
 over a mean with upstream's memory layout. `randn_like` follows strides, so the layout matters for parity.
 
@@ -902,7 +905,7 @@ so a stale client cannot put the engine back on an old setting.
 ## Tests
 
 The parity and speed tests in `tests/`. They need a CUDA GPU and the model (`test_serve_requests.py` needs neither: it runs on
-a CPU with no model); each writes `result.json` (and wavs to listen to) into the output directory. The parity tests run in PyTorch's deterministic mode
+a CPU with no model; `test_fuse_bias.py` runs on a CPU with a small random model); each writes `result.json` (and wavs to listen to) into the output directory. The parity tests run in PyTorch's deterministic mode
 (`CUBLAS_WORKSPACE_CONFIG=:4096:8`, `torch.use_deterministic_algorithms(True)`), where the same input repeats bit for
 bit. Without it the same seed does not repeat on GPU: that is upstream behaviour, not a bug.
 
@@ -927,7 +930,12 @@ bit. Without it the same seed does not repeat on GPU: that is upstream behaviour
 | `ast_agreement.py` | whether the AST music guard decides the same in float16 or bfloat16 as in float32, batched against single scoring, and what a slower cadence misses, over a list of takes | `python tests/ast_agreement.py OUT.json --takes LIST.txt [--dtypes float16] [--thr 0.1 0.15] [--every 2]` |
 | `w8_prefill_check.py` | the 8-bit weights on calls of 16 to 2688 rows: cosine, relative error and time of each linear against bf16, and the whole LLM on a prefill-sized input | `python tests/w8_prefill_check.py OUT.json [--model PATH]` |
 | `listen_serve.py` | whole takes for a listening check, rendered through a running `examples/serve.py` (guards and heal on, as the example server runs them), once per weights arm | `python tests/listen_serve.py ARM OUT.json --texts TEXTS.json [--url URL]` |
-| `test_serve_requests.py` | the request handling of `examples/serve.py`, with no model and no GPU: body and batch limits, routing and job shapes, number ranges, the fixed 500 body, the Host check, the token, and `parse()` against the regex version it replaced | `python tests/test_serve_requests.py` |
+| `test_serve_requests.py` | the request handling of `examples/serve.py`, with no model and no GPU: body and batch limits, routing and job shapes, number ranges, the fixed 500 body, the Host check, the token, `parse()` against the regex version it replaced, and the result loop for a job with no audio (its own `"error"` result, no file, an older file at its path removed, the other jobs saved) | `python tests/test_serve_requests.py` |
+| `test_serve_live.py` | `examples/serve.py`'s `render_batch` on a real model, called directly (uses `serve_harness.py`, which loads `serve.py` without starting the server): result keys and wavs of a two-job batch, twice (voice cache miss, then hit); a job whose audio is `None` gets its own `"error"` result while the other job is saved; synchronizing CUDA calls per decode step, guards off and on | `python tests/test_serve_live.py OUT --model PATH --voices-dir DIR --tree .` |
+| `test_nan_row.py` | a row whose token probabilities turn NaN inside a real batched render: an unfinished row raises a `RuntimeError` naming the row and the step, the same process then renders again bit for bit; a NaN in a row that has already finished changes nothing | `python tests/test_nan_row.py OUT --model PATH --voices-dir DIR --tree .` |
+| `test_row_multinomial.py` | the row sampler alone, on a GPU: valid rows draw the same tokens as the version before the bad-row mark (20,000 draws at the real vocabulary width; `--ref-src` points at that version's `vv_fast.py`); a row with NaN, inf, no mass or a negative total returns `BAD_ROW` and leaves the other rows' draws unchanged | `python tests/test_row_multinomial.py [--ref-src OLD/vibevoice_turbo/vv_fast.py]` |
+| `test_voicecache_tok.py` | the voice cache key follows the tokenizer's weights: a copy of the tokenizer with one encoder weight changed gets its own key and a miss; converter and live entries share a key; an entry without a fingerprint is never served; the entry and `index.json` name the loaded checkpoint and the fingerprint | `python tests/test_voicecache_tok.py OUT --model ID --voices V1.wav V2.wav --phase main` |
+| `test_fuse_bias.py` | `fuse_projections` when gate/up carry a bias (a small random Qwen2 model on the CPU; the VibeVoice checkpoints have none): fused equals unfused | `python tests/test_fuse_bias.py` |
 
 All take `--model` (a Hub id or local path; default `$VV_MODEL` or `vibevoice/VibeVoice-7B`) and
 `--short/--med/--dialog` to replace the default texts. The default texts are public-domain passages from Charles
@@ -952,7 +960,7 @@ the test's checks that passed; none failed.
 | `w8_prefill_check.py` | VibeVoice-7B: cosine against the bf16 linear at least 0.99963 at every row count | cannot run (no FP8 on this GPU) |
 | served render, no `--weights` flag | VibeVoice-7B: `weights auto: standard`, 212 linears changed, take clean | `weights auto: best`, take clean |
 
-`test_serve_requests.py` needs no GPU: 160 of 160 checks pass on a CPU.
+`test_serve_requests.py` needs no GPU: 172 of 172 checks pass on a CPU.
 
 ### `test_tail_hold.py`
 

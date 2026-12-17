@@ -11,9 +11,13 @@ voice's conditioning depends on which voices share its batch. The cache gives ea
 encoding: the one it gets when rendered alone. The per-request noise (mean + std*randn, 'gaussian',
 fix_std 0.5) is still drawn at render time from the seeded generator, over a mean with upstream's
 memory layout ([B,64,F] permuted: randn_like follows strides), so the draw is the same as upstream's.
-Key: sha256 of the voice as the model sees it (db-normalized, bf16, zero-filled to whole 3200-sample
-frames). A changed voice file gets a new key, so a stale entry is never used. On a miss the voice is
-encoded live alone, saved, and logged as MISS: a render never fails.
+Key: sha256 of the tokenizer's fingerprint (tok_fingerprint: the encoder weights that produce the latent)
+and of the voice as the model sees it (db-normalized, bf16, zero-filled to whole 3200-sample frames). A
+changed voice file gets a new key, and so does the same voice under another checkpoint (VibeVoice-7B and
+VibeVoice-1.5B have different tokenizer weights), so a stale entry and another model's entry are never
+used. Entries written before the fingerprint was part of the key are never looked up: their voices are
+encoded again on first use, and the old files can be deleted. On a miss the voice is encoded live
+alone, saved, and logged as MISS: a render never fails.
 
 Converter (run at session start or after a voice changes; loads only the acoustic tokenizer):
     python -m vibevoice_turbo.vv_voicecache build [wav or dir ...]
@@ -42,24 +46,48 @@ STATS = {"hit": 0, "miss": 0, "live": 0}
 LIVE_LENGTHS = None   # test hook: exact sample length of each voice row, in row order, for the LIVE reference
 
 
-def key_of(row_bf16_cpu, n_frames):
-    """row: 1-D bf16 waveform as the model receives it (may carry batch padding). n_frames: its valid frames."""
+def tok_fingerprint(tok):
+    """16 hex digits naming the weights that turn a voice into its latent: sha256 over every tensor of the acoustic tokenizer's
+    encoder (name, dtype, shape, bytes; in name order), as loaded. Computed once per install() and once per build(). Two
+    checkpoints with different encoder weights get different fingerprints, and so does one checkpoint loaded in another dtype
+    (its latents differ too). The decoder and the tokenizer's config are not part of it."""
+    h = hashlib.sha256()
+    sd = getattr(tok, "encoder", tok).state_dict()
+    for name in sorted(sd):
+        t = sd[name].detach().to("cpu").contiguous()
+        h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|".encode())
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
+def key_of(row_bf16_cpu, n_frames, tok_fp):
+    """row: 1-D bf16 waveform as the model receives it (may carry batch padding). n_frames: its valid frames.
+    tok_fp: tok_fingerprint() of the tokenizer that encodes it, so one voice has one entry per set of tokenizer weights."""
+    if not tok_fp:
+        raise ValueError("key_of needs the tokenizer fingerprint (tok_fingerprint(tokenizer))")
     want = n_frames * RATIO
     x = row_bf16_cpu[:want]
     if x.numel() < want:
         x = torch.cat([x, x.new_zeros(want - x.numel())])
-    return hashlib.sha256(x.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()[:32]
+    h = hashlib.sha256(f"tok:{tok_fp}|".encode()); h.update(x.contiguous().view(torch.int16).numpy().tobytes())
+    return h.hexdigest()[:32]
+
+
+def model_name(model):
+    """The checkpoint a loaded model came from (its config's name or path), for an entry's "model" field."""
+    return str(getattr(getattr(model, "config", None), "_name_or_path", "") or getattr(model, "name_or_path", "") or "unknown")
 
 
 def _path(k):
     return os.path.join(CACHE, k + ".pt")
 
 
-def _save(k, mean, length, src):
+def _save(k, mean, length, src, tok_fp, model):
+    """model: the checkpoint whose tokenizer made this entry (information for a reader; the key carries tok_fp)."""
     os.makedirs(CACHE, exist_ok=True)
     tmp = _path(k) + f".tmp{os.getpid()}"
     torch.save({"mean": mean.detach().to("cpu").contiguous(), "frames": mean.shape[0], "length": length, "src": src,
-                "model": MODEL, "built": time.strftime("%Y-%m-%d %H:%M:%S")}, tmp)
+                "model": model, "tok": tok_fp, "built": time.strftime("%Y-%m-%d %H:%M:%S")}, tmp)
     os.replace(tmp, _path(k))
 
 
@@ -100,6 +128,7 @@ def install(model):
     inner = model.model
     tok = inner.acoustic_tokenizer
     live = os.environ.get("VV_VOICECACHE_LIVE") == "1"
+    fp = None if live else tok_fingerprint(tok); name = model_name(model)   # once per install: the weights do not change under us
 
     @torch.no_grad()
     def process(speech_tensors, speech_masks, speech_type="audio"):
@@ -115,12 +144,12 @@ def install(model):
                 STATS["live"] += 1
                 w = rows[i][: LIVE_LENGTHS[i]] if LIVE_LENGTHS else _exact(rows[i], n)
                 means.append(encode_one(tok, w, speech_tensors.device, speech_tensors.dtype)); continue
-            k = key_of(rows[i], n); got = _load(k, speech_tensors.device)
+            k = key_of(rows[i], n, fp); got = _load(k, speech_tensors.device)
             if got is None:
                 STATS["miss"] += 1
                 w = _exact(rows[i], n)
                 m = encode_one(tok, w, speech_tensors.device, speech_tensors.dtype)
-                _save(k, m, w.numel(), "live-miss"); _mem[k] = (m, w.numel())
+                _save(k, m, w.numel(), "live-miss", fp, name); _mem[k] = (m, w.numel())
                 print(f"vv_voicecache MISS {k} ({n} frames): encoded live and saved; run the converter after voice changes", flush=True)
             else:
                 STATS["hit"] += 1; m = got[0]
@@ -163,26 +192,29 @@ def _load_tokenizer(device="cuda", dtype=torch.bfloat16):
     return tok.to(device=device, dtype=dtype).eval()
 
 
-def build(paths, tok=None, proc=None):
+def build(paths, tok=None, proc=None, model=None):
+    """tok: a loaded acoustic tokenizer (default: MODEL's, loaded here). model: the name saved in each entry when tok is given."""
     from vibevoice.processor.vibevoice_processor import VibeVoiceProcessor
     proc = proc or VibeVoiceProcessor.from_pretrained(MODEL)
+    model = model or (MODEL if tok is None else "unknown")
     tok = tok or _load_tokenizer()
-    dev = next(tok.parameters()).device
+    dev = next(tok.parameters()).device; fp = tok_fingerprint(tok)
     out = {}
     for p in paths:
         wav = proc.audio_processor._load_audio_from_path(p)
         if proc.db_normalize and proc.audio_normalizer:
             wav = proc.audio_normalizer(wav)
         row = torch.tensor(wav, dtype=torch.float32).to(torch.bfloat16)
-        n = math.ceil(row.numel() / RATIO); k = key_of(row, n)
+        n = math.ceil(row.numel() / RATIO); k = key_of(row, n, fp)
         if os.path.exists(_path(k)) and torch.load(_path(k), map_location="cpu", weights_only=True).get("src") != "live-miss":
             out[p] = {"key": k, "frames": n, "status": "cached"}; continue   # a live-miss entry may be trimmed: rebuild it from the file
-        _save(k, encode_one(tok, row, dev, torch.bfloat16), row.numel(), p)
+        _save(k, encode_one(tok, row, dev, torch.bfloat16), row.numel(), p, fp, model)
         out[p] = {"key": k, "frames": n, "status": "built"}
     os.makedirs(CACHE, exist_ok=True)
     idx = os.path.join(CACHE, "index.json")
     old = json.load(open(idx)) if os.path.exists(idx) else {}
-    old.update({p: dict(v, at=time.strftime("%Y-%m-%d %H:%M:%S")) for p, v in out.items()})
+    # index.json is a note for people (nothing reads it): the last build of each path, and for which tokenizer and model
+    old.update({p: dict(v, tok=fp, model=model, at=time.strftime("%Y-%m-%d %H:%M:%S")) for p, v in out.items()})
     json.dump(old, open(idx + ".tmp", "w"), indent=1); os.replace(idx + ".tmp", idx)
     return out
 

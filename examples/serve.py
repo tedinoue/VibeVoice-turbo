@@ -8,10 +8,13 @@ one GPU stream); waiting requests go lowest "priority" first, then in arrival or
                            [--model vibevoice/VibeVoice-7B] [--steps 7]
 
 POST /render  {"script": path or "text": str, "names": [...], "speakers": [wav per speaker, in order], "out": path, "seed": 1234}
-  -> {"turns", "words", "render_s", "audio_s", "out", "guard", "tail", "capped", "seed"}
+  -> {"turns", "words", "render_s", "audio_s", "out", "guard", "tail", "capped", "seed"}, plus "error" when the model produced no
+  audio (then "out" is null and "audio_s" 0.0; see /batch). The HTTP status is 200 in both cases: check "error".
 POST /batch   {"jobs": [job, ...], "priority": 5, "autocorrect": bool, "heal": bool, "ast": bool, "guards_off": [...], "voice_floor": bool, "lead_limit": "strict" | "off" | dB}
   -> [result, ...]: all jobs in ONE generate call. One cfg and sampling setting per batch (the first job's); with row seeds on
-  (settings.ROW_SEEDS) each job keeps its own seed.
+  (settings.ROW_SEEDS) each job keeps its own seed. A job the model produced no audio for gets its own result with an "error"
+  text, "out": null and "audio_s": 0.0; no file is written for it, and a file already at its "out" path is removed, so an older take
+  cannot be read as this one. The other jobs of the batch are saved and returned as usual. Check "error" in each result.
 GET  /health
 
 Script: one turn per line, "Speaker N: text" or, with "names", "NAME: text" (names map to speakers 1..k in order). A line without
@@ -226,6 +229,20 @@ def parse(job):
 
 def render(job): return render_batch([job])[0]
 
+def save_row(job, sp):
+    """Write one row's audio to its job's path. Returns (audio seconds, the result's "out", error text or None). A row the model
+    produced no audio for (upstream returns None for it) is not written: its result carries the error, and the batch goes on.
+    A file already at that path (inside --out-dir) is removed: the caller asked for it to be replaced, and left in place it
+    would be read as this render by a caller that opens its "out" path without checking "error"."""
+    if sp is None or sp.numel() == 0:
+        stale = ""
+        try: os.remove(job["_out"])
+        except FileNotFoundError: pass
+        except OSError: stale = "; an older file at that path could not be removed"
+        return 0.0, None, "no audio: the model produced no speech for this job; nothing was written" + stale
+    os.makedirs(os.path.dirname(job["_out"]), exist_ok=True); proc.save_audio(sp, output_path=job["_out"])
+    return round(sp.shape[-1] / 24000, 1), job["out"], None
+
 def render_batch(jobs):
     """Several scripts in one generate call; each output trimmed to its own length by the processor."""
     P = [parse(j) for j in jobs]; job = jobs[0]
@@ -292,9 +309,10 @@ def render_batch(jobs):
         rep[r] = dict(hr, status="error" if hr.get("error") else ("unresolved" if iss else "clean"), issues=iss, join_s=round(join, 2), batch=rep[r], heal_s=heal_s[r])
     res = []
     for r, (j, (full, _, nt), sp) in enumerate(zip(jobs, P, sps)):
-        os.makedirs(os.path.dirname(j["_out"]), exist_ok=True); proc.save_audio(sp, output_path=j["_out"])
-        res.append({"turns": nt, "words": len(full.split()), "render_s": round(gen_s + sum(heal_s), 1), "audio_s": round(sp.shape[-1] / 24000, 1), "out": j["out"]}
-                   | ({"guard": rep[r]} if ac else {}) | {"tail": tl[r], "capped": capped[r], "seed": row_seed[r] if rows_on else seed})
+        secs, outp, err = save_row(j, sp)   # a row with no audio is reported in its own result; it does not fail the batch
+        if err: print(f"NO AUDIO: row {r} ({j['out']}): {err}", flush=True)
+        res.append({"turns": nt, "words": len(full.split()), "render_s": round(gen_s + sum(heal_s), 1), "audio_s": secs, "out": outp}
+                   | ({"error": err} if err else {}) | ({"guard": rep[r]} if ac else {}) | {"tail": tl[r], "capped": capped[r], "seed": row_seed[r] if rows_on else seed})
     if any(capped): print("STEP CAP: rows " + ", ".join(str(r) for r, c in enumerate(capped) if c) + f" ran out of steps ({settings.STEP_TIMES}x prompt); their takes may be cut short", flush=True)
     print("tail hold: " + " ".join(f"row{r} held {t['held']} run {t['max_run']}" + (" CAP" if t["cap"] else "") for r, t in enumerate(tl)), flush=True)
     # On a unified-memory GPU, GPU memory is system RAM: the caching allocator's held batch peak is RAM no other process can have.

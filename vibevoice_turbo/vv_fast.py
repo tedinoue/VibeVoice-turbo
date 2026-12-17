@@ -178,7 +178,7 @@ def _dual_forward(model, pin, nin):
         h = res + at.o_proj(torch.cat(outs, 0))
         res = h; y = layer.post_attention_layernorm(h); mlp = layer.mlp; fg = getattr(mlp, "_vv_gu", None)
         if fg is not None:                   # fuse_projections: gate and up from one GEMM (Qwen2MLP.forward otherwise)
-            g_, u_ = F.linear(y, fg[0]).split(fg[2], -1); h = res + mlp.down_proj(mlp.act_fn(g_) * u_)
+            g_, u_ = F.linear(y, fg[0], fg[1]).split(fg[2], -1); h = res + mlp.down_proj(mlp.act_fn(g_) * u_)
         else:
             h = res + mlp(y)
     h = lm.norm(h)
@@ -363,6 +363,8 @@ def _tail_loud(chunk):
 
 _EDITS.append(("""            next_tokens[finished_tags] = generation_config.eos_token_id
 """, """            _nt = next_tokens.tolist()   # vv_fast: the step's one device-to-host copy; the bookkeeping below reads _nt and _fh
+            _bad = [_r for _r in range(batch_size) if _nt[_r] < 0 and not _fh[_r]]   # vv_fast: row_multinomial's BAD_ROW mark, read from the same copy
+            if _bad: raise RuntimeError(f"vv_fast: the token probabilities of row(s) {_bad} are not a distribution at step {step} (NaN, inf or no mass); no token can be sampled")
             if _TAIL[0] > 0:   # vv_fast tail hold: see vv_fast._TAIL
                 try: _held
                 except NameError: _held = [0] * batch_size; _held_n = [0] * batch_size; _held_log = []
@@ -497,6 +499,12 @@ def row_multinomial(probs, gens):
     cumulative sums in float32, the precision torch.multinomial samples in (float64 measured 2x slower at batch 4 on GB10). A token with
     probability 0 is never picked (the cumulative sum does not rise there; if rounding puts u_i * total at the total, the last token
     with probability > 0 is taken).
+    A row that is not a distribution (its total is NaN, inf, zero or negative: a NaN or inf anywhere in the row makes the total so)
+    gets BAD_ROW instead of a token. torch.multinomial raises for such a row; here the search would return an index past the
+    vocabulary (NaN) or token 0 (no mass), and an index past the vocabulary is a device-side assert at the next embedding lookup. The
+    mark stays on the GPU; the generate loop reads it from the one host copy of the tokens it already makes each step and raises for
+    an unfinished row. A caller outside that loop has to check for BAD_ROW itself. A negative entry inside a row with a positive
+    total is not checked (softmax cannot produce one).
     Efficiency: torch.multinomial checks its input with two .item() calls (two host syncs) and draws one exponential per vocabulary
     entry (~152k), once per row. Here: one 1-element draw per row (each generator is its own stream, so one launch each), then one
     batched cumsum + searchsorted, with no host sync."""
@@ -504,7 +512,11 @@ def row_multinomial(probs, gens):
     cdf = probs.to(torch.float32).cumsum(-1); tot = cdf[:, -1:].contiguous()
     idx = torch.searchsorted(cdf, u.unsqueeze(1) * tot, right=True)
     last = torch.searchsorted(cdf, tot, right=False)   # the first index reaching the total = the last token with probability > 0
-    return torch.minimum(idx, last).squeeze(1)
+    ok = torch.isfinite(tot) & (tot > 0)
+    return torch.minimum(idx, last).masked_fill(~ok, BAD_ROW).squeeze(1)
+
+
+BAD_ROW = -1   # row_multinomial's mark for a row it could not sample
 _EDITS.append(("""                speech_latent = self.sample_speech_tokens(
                     positive_condition,
                     negative_condition,

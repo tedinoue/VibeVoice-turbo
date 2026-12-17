@@ -500,7 +500,7 @@ class Watch:
 
     def push(self, s):
         s["nbuf"] = len(self.buf); s["t"] = len(self.buf) / self.SR; s.setdefault("redone", self.redone); self.snaps.append(s)
-        if len(self.snaps) > 80: self.snaps.pop(0)   # ~21 s at SAVE_EVERY 2; rollback targets reach ~15 s back at most
+        if len(self.snaps) > 80: self.snaps.pop(0)   # ~21 s at SAVE_EVERY 2 (what examples/serve.py sets), ~85 s at the class default 8; rollback targets reach ~15 s back at most
         if self.nlog: self.nlog = [e for e in self.nlog if e[1] >= self.snaps[0]["step"]]
 
     def _floors(self):
@@ -636,7 +636,7 @@ class Watch:
             r = self._restore(target, keep_rng=True, why=f"forced at step {step}")
             return r if r is None or not self.split else (r[0], r[1], self.row)
         if self.mode == "live" and self.cliff_pending is not None: return self._detect(act=True)   # end cliff: the row is held for this
-        chk = step % self.CHECK_EVERY == 1   # odd steps: never the same step as an even-step snapshot (SAVE_EVERY 2)
+        chk = step % self.CHECK_EVERY == 1   # odd steps: never the same step as a snapshot, which lands on even steps (SAVE_EVERY 2 or the class default 8)
         if self.mode == "dry" or not chk or self.mode == "replay":
             if self.mode == "dry" and chk: self._detect(act=False)
             return None
