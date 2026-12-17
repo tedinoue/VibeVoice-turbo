@@ -15,7 +15,7 @@ import torch
 from vibevoice_turbo import vv_fast
 
 LIB = os.environ.get("VV_NATIVE_LIB") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "native", "libvvnative.so")
-STATS = {"native": 0, "fallback": 0, "why": {}}
+STATS = {"native": 0, "fallback": 0, "why": {}, "diff_native": 0, "diff_fallback": 0}
 _S = {"lib": None, "model": None, "keep": None, "L": 0, "tab": 0, "patched": []}
 _P = ctypes.c_void_p
 
@@ -28,6 +28,10 @@ def _lib():
         lib.vvn_lm_set_layer.argtypes = [ctypes.c_int] + [_P] * 12
         lib.vvn_lm_set_final.argtypes = [_P, _P, _P, ctypes.c_int]
         lib.vvn_lm_step.argtypes = [_P, _P, _P, ctypes.c_int, _P, _P, _P, _P, _P]
+        lib.vvn_diff_create.argtypes = [ctypes.c_int] * 4 + [ctypes.c_float, ctypes.c_int]
+        lib.vvn_diff_set_layer.argtypes = [ctypes.c_int] + [_P] * 5
+        lib.vvn_diff_set_final.argtypes = [_P] * 4
+        lib.vvn_diff_run.argtypes = [_P, _P, _P, ctypes.c_int, ctypes.c_int, _P, _P, ctypes.c_float]
         rc = lib.vvn_init()
         if rc: raise RuntimeError(f"vv_native: vvn_init failed ({rc})")
         _S["lib"] = lib
@@ -144,6 +148,102 @@ def dual_forward(model, pin, nin):
     hp, hn = out[:B].unsqueeze(1), out[B:].unsqueeze(1)
     return (VibeVoiceCausalLMOutputWithPast(logits=model.lm_head(hp[:, -1:, :]), past_key_values=caches[0], last_hidden_state=hp),
             VibeVoiceCausalLMOutputWithPast(logits=None, past_key_values=caches[1], last_hidden_state=hn))
+
+
+# ---- N2: the diffusion head's sampling loop ----
+_D = {"head": None, "keep": None, "coef": None, "coef_key": None, "temb_key": None, "temb": None}
+
+
+def solver_coefficients(sch, st):
+    """The solver's step k as a linear map, read off the scheduler itself by probing it in float64 with unit inputs:
+    prev = a x + b g + c m_prev and m = d x + e g, where x is the sample, g the guided model output and m the solver's stored
+    (converted) output. Returns steps rows of (a, b, c, d, e). Valid for a deterministic multistep solver of order <= 2."""
+    import copy
+    order = sch.config.solver_order
+    if order > 2: raise RuntimeError("vv_native: solver order above 2 is not supported")
+    if "sde" in str(getattr(sch.config, "algorithm_type", "")): raise RuntimeError("vv_native: a stochastic solver cannot be folded into coefficients")
+    s = copy.deepcopy(sch); rows = []
+    for k, t in enumerate(st[2]):
+        got = []
+        for bx, bg, bm in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)):
+            vv_fast._sch_reset(s, st); s._step_index = k; s._begin_index = 0; s.lower_order_nums = min(k, order)
+            mo = [None] * order
+            if k > 0: mo[-1] = torch.tensor([[bm]], dtype=torch.float64)
+            s.model_outputs = mo
+            prev = s.step(torch.tensor([[bg]], dtype=torch.float64), t, torch.tensor([[bx]], dtype=torch.float64)).prev_sample
+            got.append((float(prev), float(s.model_outputs[-1])))
+        rows.append((got[0][0], got[1][0], got[2][0] if k > 0 else 0.0, got[0][1], got[1][1]))
+    return rows
+
+
+def bind_diffusion(model, max_n=1):
+    lib = _lib(); head = model.model.prediction_head
+    if _D["head"] is not None:
+        if _D["head"] is head: return
+        raise RuntimeError("vv_native: one diffusion head per process")
+    if not vv_fast._plain_head(head): raise RuntimeError("vv_native: the diffusion head's forward is not upstream's")
+    keep = []
+    def p(t):
+        t = t.data
+        if not t.is_contiguous() or t.dtype != torch.bfloat16: raise RuntimeError("vv_native: a head weight is not contiguous bf16 (--weights best)")
+        keep.append(t); return t.data_ptr()
+    L0 = head.layers[0]
+    if not isinstance(L0.ffn.gate_proj, torch.nn.Linear): raise RuntimeError("vv_native: the head's linears are not nn.Linear (8-bit weights are not supported yet)")
+    H, I, Dl = head.cond_proj.weight.shape[0], L0.ffn.gate_proj.weight.shape[0], head.noisy_images_proj.weight.shape[1]
+    rc = lib.vvn_diff_create(H, I, Dl, len(head.layers), float(L0.norm.eps), max_n)
+    if rc: raise RuntimeError(f"vv_native: vvn_diff_create failed ({rc})")
+    for i, L in enumerate(head.layers):
+        rc = lib.vvn_diff_set_layer(i, p(L.adaLN_modulation[1].weight), p(L.norm.weight), p(L.ffn.gate_proj.weight), p(L.ffn.up_proj.weight), p(L.ffn.down_proj.weight))
+        if rc: raise RuntimeError(f"vv_native: vvn_diff_set_layer {i} failed ({rc})")
+    F_ = head.final_layer
+    if F_.norm_final.weight is not None or float(F_.norm_final.eps) != float(L0.norm.eps): raise RuntimeError("vv_native: unexpected final norm")
+    lib.vvn_diff_set_final(p(head.noisy_images_proj.weight), p(head.cond_proj.weight), p(F_.adaLN_modulation[1].weight), p(F_.linear.weight))
+    _D.update(head=head, keep=keep, Dl=Dl, max_n=max_n)
+
+
+def sample_rows(model, condition, neg_condition, cfg_scale, rows):
+    """The native form of vv_fast._sample_rows (per-row noise, one diffusing row); None when the call is not of that shape."""
+    head = model.model.prediction_head
+    if _D["head"] is not head or vv_fast._ROWGEN[0] is None or condition.shape[0] != 1 or condition.dtype != torch.bfloat16:
+        STATS["diff_fallback"] += 1; return None
+    cond = torch.cat([condition, neg_condition], dim=0).to(head.device).contiguous()
+    rl = rows if isinstance(rows, list) else rows.tolist()
+    noise = torch.cat([torch.randn(1, _D["Dl"], generator=vv_fast._ROWGEN[0][r], device=cond.device, dtype=torch.float32) for r in rl]).to(cond).contiguous()
+    st, temb = vv_fast._diff_tables(model, head, cond)
+    if _D["coef_key"] is not st:
+        co = solver_coefficients(model.model.noise_scheduler, st)
+        _D["coef"] = (ctypes.c_float * (5 * len(co)))(*[v for r in co for v in r]); _D["coef_key"] = st; _D["coef_rows"] = co
+    if _D["temb_key"] is not temb:
+        tk = [t.contiguous() for t in temb]
+        if any(t.shape != cond.shape or t.dtype != torch.bfloat16 for t in tk): STATS["diff_fallback"] += 1; return None
+        _D["temb"] = (tk, (_P * len(tk))(*[t.data_ptr() for t in tk])); _D["temb_key"] = temb
+    out = torch.empty_like(noise)
+    rc = _S["lib"].vvn_diff_run(cond.data_ptr(), noise.data_ptr(), out.data_ptr(), 1, len(_D["temb"][0]), _D["temb"][1], _D["coef"], float(cfg_scale))
+    if rc: raise RuntimeError(f"vv_native: vvn_diff_run failed ({rc})")
+    STATS["diff_native"] += 1
+    return out
+
+
+def patch_name(name, fn):
+    """Point every built generate at `fn` for the helper it holds under `name` in its own globals; returns how many were changed."""
+    import gc, types
+    n = 0
+    for f in gc.get_objects():
+        if isinstance(f, types.FunctionType) and f.__name__ == "generate" and name in f.__globals__ and f.__globals__ is not vars(vv_fast):
+            f.__globals__[name] = fn; n += 1
+    return n
+
+
+def install_diffusion(model):
+    bind_diffusion(model); py = _D.setdefault("py", vv_fast._sample_rows)
+    def native_or_python(m, condition, neg_condition, cfg_scale, rows):
+        r = sample_rows(m, condition, neg_condition, cfg_scale, rows)
+        return r if r is not None else py(m, condition, neg_condition, cfg_scale, rows)
+    return patch_name("_sample_rows", native_or_python)
+
+
+def uninstall_diffusion():
+    if _D.get("py") is not None: patch_name("_sample_rows", _D["py"])
 
 
 def patch(fn):

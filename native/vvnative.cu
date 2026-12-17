@@ -5,6 +5,8 @@
 //   N0  vvn_linear_bf16: one linear layer (toolchain proof).
 //   N1  vvn_lm_*: the Qwen2 language model's decode step for one new token per row, positive rows then negative rows,
 //       reading and writing the key/value slabs of vv_fast.SlabCache in place.
+//   N2  vvn_diff_*: the diffusion head's sampling loop for one frame (condition projection, S head passes on
+//       [conditioned; unconditioned] rows, classifier-free guidance, and the solver step as per-step coefficients).
 // Rounding follows torch's bf16 path where it is cheap to (norm, bias, RoPE, residual, MLP); attention runs in fp32.
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -34,7 +36,7 @@ __global__ void k_rmsnorm(const bf16* __restrict__ in, const bf16* __restrict__ 
     for (int o = 128; o > 0; o >>= 1) { if (tid < o) sh[tid] += sh[tid + o]; __syncthreads(); }
     const float inv = rsqrtf(sh[0] / (float)H + eps);
     bf16* y = out + (size_t)r * H;
-    for (int i = tid; i < H; i += 256) y[i] = f2b(b2f(w[i]) * rnd(b2f(x[i]) * inv));
+    for (int i = tid; i < H; i += 256) { const float nv = rnd(b2f(x[i]) * inv); y[i] = w ? f2b(b2f(w[i]) * nv) : f2b(nv); }   // w null: no weight
 }
 
 // After the q, k, v GEMMs (fp32): add the biases, apply RoPE to q and k, write k and v into the slabs at index n of
@@ -137,6 +139,48 @@ __global__ void k_silu_mul(const float* __restrict__ fg, const float* __restrict
     act[i] = f2b(rnd(g / (1.f + expf(-g))) * rnd(fu[i]));
 }
 
+// ---- N2 kernels: the diffusion head (VibeVoiceDiffusionHead) ----
+// c = round(cond_proj + temb); sc = silu(c): the input of every adaLN linear of this diffusion step.
+__global__ void k_c_silu(const float* __restrict__ fcp, const bf16* __restrict__ temb, bf16* __restrict__ sc, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float c = rnd(rnd(fcp[i]) + b2f(temb[i]));
+    sc[i] = f2b(c / (1.f + expf(-c)));
+}
+// x[r] = round(noisy_images_proj(speech)[r mod N]): the same latent on the conditioned and unconditioned rows.
+__global__ void k_x0(const float* __restrict__ fx, bf16* __restrict__ x, int N, int H) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * N * H) return;
+    x[i] = f2b(fx[(size_t)((i / H) % N) * H + i % H]);
+}
+// modulate(norm(x), shift, scale) = nx * (1 + scale) + shift; mod holds C chunks of H per row: shift, scale(, gate).
+__global__ void k_modulate(const bf16* __restrict__ nx, const float* __restrict__ mod, bf16* __restrict__ m, int R, int H, int C) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= R * H) return;
+    const int r = i / H, e = i % H;
+    const float* q = mod + (size_t)r * C * H;
+    m[i] = f2b(rnd(b2f(nx[i]) * rnd(1.f + rnd(q[H + e]))) + rnd(q[e]));
+}
+// x = x + gate * ffn(...): gate is the third chunk of the layer's adaLN output.
+__global__ void k_gate_resid(bf16* __restrict__ x, const float* __restrict__ mod, const float* __restrict__ fo, int R, int H) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= R * H) return;
+    const int r = i / H, e = i % H;
+    x[i] = f2b(b2f(x[i]) + rnd(rnd(mod[(size_t)r * 3 * H + 2 * H + e]) * rnd(fo[i])));
+}
+// Guidance and the solver step: g = u + cfg * (c - u); prev = a x + b g + c m_prev; m = d x + e g (the solver's stored output).
+__global__ void k_cfg_step(const float* __restrict__ eps, bf16* __restrict__ sp, float* __restrict__ mprev, int N, int Dl, float cfg,
+                           float ca, float cb, float cc, float cd, float ce, int has_prev) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * Dl) return;
+    const float c = rnd(eps[i]), u = rnd(eps[(size_t)N * Dl + i]);
+    const float g = rnd(u + rnd(cfg * rnd(c - u)));
+    const float x = b2f(sp[i]);
+    const float prev = ca * x + cb * g + (has_prev ? cc * mprev[i] : 0.f);
+    mprev[i] = rnd(cd * x + ce * g);
+    sp[i] = f2b(prev);
+}
+
 struct Layer { const bf16 *ln1, *wq, *bq, *wk, *bk, *wv, *bv, *wo, *ln2, *wg, *wu, *wd; };
 struct LM {
     int L = 0, H = 0, Hq = 0, Hkv = 0, D = 0, I = 0, KV = 0, maxR = 0, tab = 0;
@@ -157,6 +201,16 @@ static cublasStatus_t gemm_f32(const bf16* x, const bf16* W, float* y, int T, in
 #define GRID(n) (unsigned)(((size_t)(n) + 255) / 256), 256
 #define BL(call) do { cublasStatus_t st_ = (call); if (st_ != CUBLAS_STATUS_SUCCESS) return 2000 + (int)st_; } while (0)
 #define CU(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) return 1000 + (int)e_; } while (0)
+
+struct DLayer { const bf16 *ada, *normw, *wg, *wu, *wd; };
+struct Diff {
+    int H = 0, I = 0, Dl = 0, nl = 0, maxN = 0; float eps = 1e-5f;
+    std::vector<DLayer> layers;
+    const bf16 *wnoisy = nullptr, *wcond = nullptr, *wfada = nullptr, *wflin = nullptr;
+    bf16 *x = nullptr, *nx = nullptr, *m = nullptr, *sc = nullptr, *act = nullptr, *sp = nullptr;
+    float *fcp = nullptr, *fmod = nullptr, *fg = nullptr, *fu = nullptr, *fo = nullptr, *fx = nullptr, *feps = nullptr, *mprev = nullptr;
+};
+static Diff g_df;
 
 extern "C" {
 
@@ -253,6 +307,68 @@ int vvn_lm_step(const bf16* embP, const bf16* embN, bf16* out, int B, void* cons
         k_resid<<<GRID((size_t)R * H)>>>(m.h, m.fo, R * H);
     }
     k_rmsnorm<<<R, 256>>>(m.h, m.normw, out, H, m.eps);
+    CU(cudaGetLastError());
+    return 0;
+}
+
+// The diffusion head: sizes and scratch. max_n = frames (rows that diffuse) per call; the head runs on 2 * max_n rows.
+int vvn_diff_create(int hidden, int inter, int latent, int n_layers, float eps, int max_n) {
+    if (!g_blas) return -1;
+    Diff& d = g_df;
+    if (d.H) return -2;
+    d.H = hidden; d.I = inter; d.Dl = latent; d.nl = n_layers; d.eps = eps; d.maxN = max_n; d.layers.resize(n_layers);
+    const size_t R = 2 * (size_t)max_n, N = max_n;
+    CU(cudaMalloc(&d.x, R * hidden * sizeof(bf16))); CU(cudaMalloc(&d.nx, R * hidden * sizeof(bf16))); CU(cudaMalloc(&d.m, R * hidden * sizeof(bf16)));
+    CU(cudaMalloc(&d.sc, R * hidden * sizeof(bf16))); CU(cudaMalloc(&d.act, R * inter * sizeof(bf16))); CU(cudaMalloc(&d.sp, N * latent * sizeof(bf16)));
+    CU(cudaMalloc(&d.fcp, R * hidden * sizeof(float))); CU(cudaMalloc(&d.fmod, R * 3 * hidden * sizeof(float))); CU(cudaMalloc(&d.fo, R * hidden * sizeof(float)));
+    CU(cudaMalloc(&d.fg, R * inter * sizeof(float))); CU(cudaMalloc(&d.fu, R * inter * sizeof(float)));
+    CU(cudaMalloc(&d.fx, N * hidden * sizeof(float))); CU(cudaMalloc(&d.feps, R * latent * sizeof(float))); CU(cudaMalloc(&d.mprev, N * latent * sizeof(float)));
+    return 0;
+}
+
+int vvn_diff_set_layer(int i, const bf16* ada, const bf16* normw, const bf16* wg, const bf16* wu, const bf16* wd) {
+    if (i < 0 || i >= g_df.nl) return -3;
+    g_df.layers[i] = DLayer{ada, normw, wg, wu, wd};
+    return 0;
+}
+
+int vvn_diff_set_final(const bf16* wnoisy, const bf16* wcond, const bf16* wfada, const bf16* wflin) {
+    g_df.wnoisy = wnoisy; g_df.wcond = wcond; g_df.wfada = wfada; g_df.wflin = wflin;
+    return 0;
+}
+
+// One frame's sampling loop. cond: [2N, H] bf16 (conditioned rows, then unconditioned). noise: [N, latent] bf16. out: [N, latent]
+// bf16. temb: `steps` device pointers, each [2N, H] bf16 (the timestep embedding of that step, per row). coef: steps * 5 floats
+// (a, b, c, d, e of k_cfg_step, from the solver). cfg: the guidance scale.
+int vvn_diff_run(const bf16* cond, const bf16* noise, bf16* out, int N, int steps, void* const* temb, const float* coef, float cfg) {
+    Diff& d = g_df;
+    if (!d.H || !d.wnoisy) return -1;
+    if (N < 1 || N > d.maxN) return -4;
+    const int R = 2 * N, H = d.H, I = d.I, Dl = d.Dl;
+    BL(gemm_f32(cond, d.wcond, d.fcp, R, H, H));
+    CU(cudaMemcpyAsync(d.sp, noise, (size_t)N * Dl * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
+    for (int k = 0; k < steps; ++k) {
+        BL(gemm_f32(d.sp, d.wnoisy, d.fx, N, H, Dl));
+        k_x0<<<GRID((size_t)R * H)>>>(d.fx, d.x, N, H);
+        k_c_silu<<<GRID((size_t)R * H)>>>(d.fcp, (const bf16*)temb[k], d.sc, R * H);
+        for (int i = 0; i < d.nl; ++i) {
+            const DLayer& l = d.layers[i];
+            BL(gemm_f32(d.sc, l.ada, d.fmod, R, 3 * H, H));
+            k_rmsnorm<<<R, 256>>>(d.x, l.normw, d.nx, H, d.eps);
+            k_modulate<<<GRID((size_t)R * H)>>>(d.nx, d.fmod, d.m, R, H, 3);
+            BL(gemm_f32(d.m, l.wg, d.fg, R, I, H)); BL(gemm_f32(d.m, l.wu, d.fu, R, I, H));
+            k_silu_mul<<<GRID((size_t)R * I)>>>(d.fg, d.fu, d.act, R * I);
+            BL(gemm_f32(d.act, l.wd, d.fo, R, H, I));
+            k_gate_resid<<<GRID((size_t)R * H)>>>(d.x, d.fmod, d.fo, R, H);
+        }
+        BL(gemm_f32(d.sc, d.wfada, d.fmod, R, 2 * H, H));
+        k_rmsnorm<<<R, 256>>>(d.x, nullptr, d.nx, H, d.eps);
+        k_modulate<<<GRID((size_t)R * H)>>>(d.nx, d.fmod, d.m, R, H, 2);
+        BL(gemm_f32(d.m, d.wflin, d.feps, R, Dl, H));
+        const float* c = coef + 5 * k;
+        k_cfg_step<<<GRID((size_t)N * Dl)>>>(d.feps, d.sp, d.mprev, N, Dl, cfg, c[0], c[1], c[2], c[3], c[4], k > 0);
+    }
+    CU(cudaMemcpyAsync(out, d.sp, (size_t)N * Dl * sizeof(bf16), cudaMemcpyDeviceToDevice, 0));
     CU(cudaGetLastError());
     return 0;
 }
