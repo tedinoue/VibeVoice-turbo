@@ -245,7 +245,8 @@ struct Issue { double t0 = 0, t1 = 0; std::string rule; };
 struct Event { double t = 0; std::string why, what; };
 struct Snap { int id = -1; long step = 0, nbuf = 0, redone = 0; double t = 0; };
 struct Hit { bool ok = false; double onset = 0; std::string rule; Hit() {} Hit(double o, const std::string& r) : ok(true), onset(o), rule(r) {} };
-struct Cmd { enum Kind { NONE, SAVE, RESTORE, STOP } kind = NONE; Snap snap; bool keep_rng = false; };
+// heal: a RESTORE after which the take continues under a NEW watcher (heal_adopt below); the reference carries the row out of its call here
+struct Cmd { enum Kind { NONE, SAVE, RESTORE, STOP } kind = NONE; Snap snap; bool keep_rng = false, heal = false; };
 
 struct Watch {
     static constexpr int SR = 24000, F = 50;
@@ -279,6 +280,10 @@ struct Watch {
     long cliff_from = 1; Hit cliff_pending; int cliff_holds = 0;
     int mus_n = 0, mus_total = 0; OptD mus_anchor; double mus_redone_s = 0.0, mus_onset = 0.0; bool mus_done = false;
     int lead_n = 0; bool lead_left = false, lead_bad = false;
+    // heal: when this watcher gives up, the take is continued from its deepest retry point under a new watcher instead of being
+    // accepted (the reference: the row is carried out and finished alone at batch 1). split: the replay test's forced rollback
+    // heals too. healed_from: for a heal's watcher, the seconds of audio it adopted (0 = none: a fresh take).
+    bool heal = false, split = false, is_heal = false; double healed_from = 0.0;
     // scratch
     std::vector<double> tmp_, y_, hann2048_, hann4096_, P_, S_, win_; Fft fft2048_, fft4096_; bool init_ = false;
 
@@ -309,19 +314,20 @@ struct Watch {
         return decide(step);
     }
 
-    std::string report_json() {
+    std::string report_json(const std::vector<Issue>* over = nullptr, const std::string& extra = "") {
         if (lead_bad && !std::any_of(issues.begin(), issues.end(), [](const Issue& i) { return starts(i.rule, "lead-in"); })) {
             Issue i; i.rule = fs("lead-in: opening left in after %d retakes", lead_n); issues.insert(issues.begin(), i);
         }
-        std::string o = std::string("{\"status\": ") + (has_error ? "\"error\"" : issues.empty() ? "\"clean\"" : "\"unresolved\"") + ", \"issues\": [";
-        for (size_t i = 0; i < issues.size(); ++i) o += std::string(i ? ", " : "") + fs("{\"t0\": %.17g, \"t1\": %.17g, \"rule\": ", issues[i].t0, issues[i].t1) + json_str(issues[i].rule) + ", \"fixed\": false}";
+        const std::vector<Issue>& is = over ? *over : issues;
+        std::string o = std::string("{\"status\": ") + (has_error ? "\"error\"" : is.empty() ? "\"clean\"" : "\"unresolved\"") + ", \"issues\": [";
+        for (size_t i = 0; i < is.size(); ++i) o += std::string(i ? ", " : "") + fs("{\"t0\": %.17g, \"t1\": %.17g, \"rule\": ", is[i].t0, is[i].t1) + json_str(is[i].rule) + ", \"fixed\": false}";
         o += "], \"error\": " + (has_error ? json_str(error) : std::string("null")) + fs(", \"rollbacks\": %d, \"redone_s\": %.17g", rollbacks, round2(redone_s + mus_redone_s));
         o += ", \"gave_up\": " + (gave ? json_str(gave_why) : std::string("null")) + ", \"guards\": [";
         { bool first = true; for (auto& g : guards) { o += std::string(first ? "" : ", ") + json_str(g); first = false; } }
         o += "], \"stopped\": " + (has_stopped ? json_str(stopped) : std::string("null"));
         o += fs(", \"music_tries\": %d, \"music_left\": %s, \"lead_tries\": %d, \"lead_left\": %s", mus_total, mus_done ? "true" : "false", lead_n, (lead_left || lead_bad) ? "true" : "false");
         int ff = 0, lf = 0; for (auto& e : events) { if (starts(e.why, "floor")) ++ff; if (starts(e.why, "lead-in")) ++lf; }
-        o += ", \"floor\": " + floor.json(ff) + ", \"lead\": " + lead.json(lf) + "}";
+        o += ", \"floor\": " + floor.json(ff) + ", \"lead\": " + lead.json(lf) + extra + "}";
         return o;
     }
 
@@ -353,8 +359,11 @@ struct Watch {
             }
             return Cmd();
         }
-        if (mode == "replay" && !forced && force_at >= 0 && step >= force_at)
-            return restore(now_s() - force_back / 7.5, true, fs("forced at step %ld", step));
+        if (mode == "replay" && !forced && force_at >= 0 && step >= force_at) {
+            Cmd r = restore(now_s() - force_back / 7.5, true, fs("forced at step %ld", step));
+            if (r.kind == Cmd::RESTORE && split) r.heal = true;
+            return r;
+        }
         if (mode == "live" && cliff_pending.ok) return detect(true);   // end cliff: the row is held for this
         if (mode == "dry" || !chk || mode == "replay") { if (mode == "dry" && chk) detect(false); return Cmd(); }
         return detect(true);
@@ -597,6 +606,7 @@ struct Watch {
     Hit lead_in() {
         if (lead_done) return Hit();
         if (!LEAD_LIMIT.has) { lead_done = true; return Hit(); }   // limit "off": no lead-in rule fires
+        if (healed_from > 0) { lead_done = true; return Hit(); }   // a heal continuation: its opening was judged before the join and cannot be redrawn here
         const int h = SR / 100;
         if ((long)buf.size() < h) return Hit();
         const double f0 = level_db(buf.data(), h, tmp_);
@@ -740,6 +750,14 @@ struct Watch {
         if (ci < 0) { if (snaps.empty()) return music_left(onset, rule, now); ci = 0; }
         const Snap s = snaps[ci]; const int n = mus_n + 1; const double first = mus_onset;
         keep_attempt(s, now);
+        if (heal && mode == "live" && n == 3) {   // as restore(): the take leaves this watcher here
+            ++mus_total;
+            gave = true; gave_t = now; gave_why = fs("music from %.1fs survived %d rollbacks in the batch: healing at batch 1", first, n - 1);
+            events.push_back({now, why, fs("HEAL: music, carried out at %.1fs for a batch-1 continuation", s.t)});
+            const Snap hs = heal_point(s); log(fs("  %6.1fs HEAL (music): carried out at %.1fs", now, hs.t));
+            cut(hs); ++reseeds;
+            Cmd c; c.kind = Cmd::RESTORE; c.snap = hs; c.keep_rng = false; c.heal = true; return c;
+        }
         cut(s);
         mus_n = n; mus_onset = first; ++mus_total;
         ++rollbacks; forced = true; mus_anchor = OptD(s.t); mus_redone_s += now - s.t;
@@ -752,6 +770,10 @@ struct Watch {
         log(fs("  %6.1fs ", now) + why + fs(": rolled back to %.1fs, %.1fs redone (music try %d, %.1f s before its first onset)", s.t, now - s.t, n, first - s.t));
         Cmd c; c.kind = Cmd::RESTORE; c.snap = s; c.keep_rng = false; return c;
     }
+
+    // Where a heal leaves this watcher: never past an opening the lead guard left flagged (the continuation could not redraw an
+    // opening it adopts). From the start snapshot instead, while it is held.
+    Snap heal_point(const Snap& s) const { return (lead_bad && !snaps.empty() && snaps[0].step == 0) ? snaps[0] : s; }
 
     // ---- the shared rollback: escalation inside an incident, MAX_TRIES, the redo budget
     Cmd restore(double target, bool keep_rng, const std::string& why) {
@@ -767,6 +789,13 @@ struct Watch {
             immune_until = now; anchor = OptD(); events.push_back({now, why, fs("ACCEPTED after %d tries from %.1fs", MAX_TRIES, s.t)});
             log(fs("  %6.1fs ", now) + why + fs(": accepted (already %d tries from %.1fs)", MAX_TRIES, s.t));
             Issue i; i.t0 = round2(std::max(inc_onset, 0.0)); i.t1 = round2(now); i.rule = why; issues.push_back(i);
+            if (heal && mode == "live") {   // continue from the deepest point tried, under a new watcher
+                issues.pop_back(); gave = true; gave_t = now; gave_why = fs("incident from %.1fs survived %d retries in the batch: healing at batch 1", inc_onset, MAX_TRIES);
+                events.push_back({now, why, fs("HEAL: carried out at %.1fs for a batch-1 continuation", s.t)});
+                const Snap hs = heal_point(s); log(fs("  %6.1fs HEAL: carried out at %.1fs", now, hs.t));
+                cut(hs); ++reseeds;
+                Cmd c; c.kind = Cmd::RESTORE; c.snap = hs; c.keep_rng = false; c.heal = true; return c;
+            }
             if (GIVE_UP) {
                 gave = true; gave_t = now; gave_why = fs("incident from %.1fs survived %d retries (%g, %g, %g s back)", inc_onset, MAX_TRIES, BACK, 2 * BACK, 4 * BACK);
                 events.push_back({now, why, "GAVE UP: re-roll this segment (" + gave_why + ")"}); log(fs("  %6.1fs GAVE UP: ", now) + gave_why);
@@ -780,6 +809,13 @@ struct Watch {
         if (!keep_rng) {
             redone_s += now - s.t;
             if (GIVE_UP && redone_s > std::max(REDONE_MIN, REDONE_CAP * now)) {
+                if (heal && mode == "live") {   // the redo budget heals too, as MAX_TRIES does
+                    gave = true; gave_t = now; gave_why = fs("rollbacks redid %.1fs of %.1fs in the batch: healing at batch 1", redone_s, now);
+                    events.push_back({now, why, fs("HEAL: redo budget spent, carried out at %.1fs for a batch-1 continuation", s.t)});
+                    const Snap hs = heal_point(s); if (hs.id != s.id) cut(hs);
+                    log(fs("  %6.1fs HEAL (redo budget): carried out at %.1fs", now, hs.t)); ++reseeds;
+                    Cmd c; c.kind = Cmd::RESTORE; c.snap = hs; c.keep_rng = false; c.heal = true; return c;
+                }
                 gave = true; gave_t = now; gave_why = fs("rollbacks redid %.1fs of %.1fs", redone_s, now);
                 events.push_back({now, why, "GAVE UP after this rollback: re-roll this segment (" + gave_why + ")"}); log(fs("  %6.1fs GAVE UP after this rollback: ", now) + gave_why);
             }
@@ -793,7 +829,7 @@ struct Watch {
     // The settings a session log starts with, so that the reference watcher can be set up the same way (native/test_g3a.py).
     std::string session_header() const {
         std::string g; for (auto& x : guards) g += (g.empty() ? "" : ",") + x;
-        return fs("H %llu %.17g %d %.17g %.17g ", seed, BACK, SAVE_EVERY, FLOOR1, FLOOR2) + (LEAD_LIMIT.has ? fs("%.17g", LEAD_LIMIT.v) : std::string("off")) + " " + mode + " " + (g.empty() ? "-" : g);
+        return fs("H %llu %.17g %d %.17g %.17g ", seed, BACK, SAVE_EVERY, FLOOR1, FLOOR2) + (LEAD_LIMIT.has ? fs("%.17g", LEAD_LIMIT.v) : std::string("off")) + " " + mode + (heal ? "+heal" : "") + (split ? "+split" : "") + " " + (g.empty() ? "-" : g);
     }
     void init() {
         if (init_) return;
@@ -821,27 +857,70 @@ inline std::vector<Issue> scan(const std::vector<float>& x, Watch& w, int chunk 
     return w.issues;
 }
 
+// The watcher of a heal continuation, from the first watcher right after its heal command (its buffer is then the kept audio) and
+// that command's snapshot. As examples/serve.py sets it up, Watch(mode, seed + 101, inject=st), and as Watch.tick's inject branch
+// leaves it at the heal call's step 1: the kept audio adopted, every scan starting at the join, the net step count carried.
+// With nothing kept (the heal point was the take's start) it is a new watcher for a fresh take, from step 0.
+inline void heal_adopt(Watch& hw, const Watch& first, const Snap& s) {
+    hw.mode = first.mode; hw.seed = first.seed + 101ULL; hw.SAVE_EVERY = first.SAVE_EVERY; hw.BACK = first.BACK; hw.guards = first.guards;
+    hw.set_limits(first.floor, first.lead); hw.FLOOR1 = first.FLOOR1; hw.FLOOR2 = first.FLOOR2; hw.LEAD_LIMIT = first.LEAD_LIMIT;
+    hw.is_heal = true; hw.heal = false; hw.split = false; hw.force_at = -1; hw.healed_from = 0.0;
+    const std::function<void(const std::string&)> lg = first.log; hw.log = [lg](const std::string& m) { lg(" [heal]" + m); };
+    if (s.nbuf == 0) { hw.log("  heal from 0.0 s: nothing carried, starting the take fresh with a start snapshot"); return; }
+    hw.buf.assign(first.buf.begin(), first.buf.begin() + s.nbuf);
+    hw.redone = 1 - (s.step - s.redone); hw.healed_from = (double)s.nbuf / Watch::SR; hw.steps = 2; hw.cur = 1;
+    const long nbuf = s.nbuf; const int hh = Watch::SR / Watch::F;
+    hw.low_from = nbuf / hh;
+    hw.click_from = std::max(0L, nbuf / (Watch::SR / 100) - (hw.CLICK_MAX + hw.CLICK_QUIET + 1));
+    hw.drop_from = std::max(1L, nbuf / hw.DROP_H - hw.DROP_BACK - 1);
+    hw.cliff_from = std::max(1L, nbuf / hw.CLIFF_H - hw.CLIFF_RUN - 1);
+    hw.mus_from = std::max(0L, fdiv(nbuf - hw.MUS_N, hw.MUS_HOP) - (long)(hw.MUS_HOLD * Watch::SR / hw.MUS_HOP));
+    if (nbuf >= (long)(hw.SPEECH_S * Watch::SR)) hw.speech_done = true;   // the first watcher passed this opening
+}
+
+// The report of a healed take, merged as examples/serve.py merges it: the heal watcher's report; issues = the first watcher's
+// before the join, then the heal watcher's; status from those; join_s, the first watcher's own report ("batch"), heal_s.
+inline std::string merged_report(Watch& first, Watch& hw, double join, double heal_s) {
+    const std::string b = first.report_json(); hw.report_json();   // (each adds its own lead-in latch issue, as report() does)
+    std::vector<Issue> is; for (auto& i : first.issues) if (i.t0 < join) is.push_back(i);
+    is.insert(is.end(), hw.issues.begin(), hw.issues.end());
+    return hw.report_json(&is, fs(", \"join_s\": %.17g, \"batch\": ", round2(join)) + b + fs(", \"heal_s\": %.1f", heal_s));
+}
+
 // A simulated engine for the decision test: the "model" reads its audio from a file, one 0.133 s chunk per step. While fewer than
-// cure_after rollbacks have happened it reads `bad`, afterwards `good` (the same length), so a defect can persist through any number
-// of retries or be cured by one. At the end of the file the model "picks speech_end": end_cliff() may hold the take one more chunk
-// (of silence). Every append, every tick's answer and every end_cliff answer goes to the session log, in the engine's own format.
-inline void simulate(Watch& w, const std::vector<float>& bad, const std::vector<float>& good, int cure_after, FILE* txt, FILE* f32) {
-    w.init(); fprintf(txt, "%s\n", w.session_header().c_str());
+// cure_after fresh streams have been drawn it reads `bad`, afterwards `good` (the same length), so a defect can persist through
+// any number of retries or be cured by one (without a heal, fresh streams = rollbacks; a heal draws one too). At the end of the
+// file the model "picks speech_end": end_cliff() may hold the take one more chunk (of silence). Every append, every tick's answer
+// and every end_cliff answer goes to the session log, in the engine's own format. A heal command is carried out as the engine
+// carries it out: the watcher is replaced (heal_adopt) and the steps are numbered as the heal call's. Returns the final report.
+inline std::string simulate(Watch& w0, const std::vector<float>& bad, const std::vector<float>& good, int cure_after, FILE* txt, FILE* f32) {
+    w0.init(); fprintf(txt, "%s\n", w0.session_header().c_str());
     const int chunk = 3200; const long cap = 8 * ((long)bad.size() / chunk + 8); std::vector<float> zeros(chunk, 0.f);
+    Watch hw; Watch* w = &w0; bool healed = false; double join = 0.0;
     for (long step = 0; step < cap; ++step) {
-        const Cmd c = w.tick(step);
-        fprintf(txt, "T %ld %d %ld %d %llu\n", step, (int)c.kind, c.kind == Cmd::RESTORE ? c.snap.step : -1L, c.keep_rng ? 1 : 0, c.kind == Cmd::RESTORE && !c.keep_rng ? w.fresh_seed() : 0ULL);
-        if (c.kind == Cmd::SAVE) w.push(step, (int)step);
+        const Cmd c = w->tick(step);
+        fprintf(txt, "T %ld %d %ld %d %llu\n", step, c.heal ? 4 : (int)c.kind, c.kind == Cmd::RESTORE ? c.snap.step : -1L, c.keep_rng ? 1 : 0, c.kind == Cmd::RESTORE && !c.keep_rng ? w->fresh_seed() : 0ULL);
+        if (c.kind == Cmd::SAVE) w->push(step, (int)step);
         else if (c.kind == Cmd::STOP) break;
-        const size_t pos = w.buf.size(); const float* src;
+        if (c.heal) {
+            if (healed) throw std::runtime_error("vv_guard: a heal's watcher asked for a heal");
+            heal_adopt(hw, w0, c.snap); hw.init(); healed = true; w = &hw; join = (double)c.snap.nbuf / Watch::SR;
+            // J: kept samples, net steps, and the stream the take goes on with (0 = kept): the first watcher's fresh draw, or the heal's own seed for a fresh take
+            fprintf(txt, "J %ld %ld %llu\n%s\n", c.snap.nbuf, c.snap.step - c.snap.redone, c.keep_rng ? 0ULL : (c.snap.nbuf == 0 ? hw.seed : w0.fresh_seed()), hw.session_header().c_str());
+            if (c.snap.nbuf == 0) { step = -1; continue; }   // a fresh take: its own step 0 is next
+            step = 1;                                        // the heal call's step 1 runs from the adopted state
+        }
+        const size_t pos = w->buf.size(); const float* src;
         if (pos + chunk > bad.size()) {   // the take's end
-            const bool hold = !w.buf.empty() && w.end_cliff(); fprintf(txt, "E %ld %d\n", step, hold ? 1 : 0);
+            const bool hold = !w->buf.empty() && w->end_cliff(); fprintf(txt, "E %ld %d\n", step, hold ? 1 : 0);
             if (!hold) break;
             src = zeros.data();
-        } else src = (w.rollbacks >= cure_after ? good : bad).data() + pos;
-        w.append(src, chunk); fwrite(src, 4, chunk, f32); fprintf(txt, "A %ld %d\n", step, chunk);
+        } else src = (w0.reseeds + hw.reseeds >= cure_after ? good : bad).data() + pos;
+        w->append(src, chunk); fwrite(src, 4, chunk, f32); fprintf(txt, "A %ld %d\n", step, chunk);
     }
-    fprintf(txt, "R %s\n", w.report_json().c_str());
+    const std::string rep = healed ? merged_report(w0, hw, join, 0.0) : w0.report_json();
+    fprintf(txt, "R %s\n", rep.c_str());
+    return rep;
 }
 
 }  // namespace vvg

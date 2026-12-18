@@ -12,7 +12,8 @@
 // What it computes is upstream VibeVoice's generate() for one script (batch 1) with VibeVoice-turbo's changes that are not
 // guards: the merged positive/negative language-model step, the diffusion solver folded into coefficients, per-job random
 // streams (one seed, one take), the token head on the valid tokens only, each voice encoded alone at its own length, and the
-// tail hold. No rollback guard and no heal: that is TurboC-2.
+// tail hold. With --guards live it is TurboC-2: vv_rollback's guards at batch 1 (vv_guard.hpp), and with --heal its heal, in
+// place. Not here yet: the AST music guard.
 // The engine is native/vvnative.cu (the same kernels the in-process library runs under PyTorch for the parity tests),
 // compiled into this program. The random streams reproduce torch's CUDA generator, so for one seed this program and the
 // Python renderer draw the same numbers.
@@ -198,9 +199,12 @@ struct Job {
     // (the test: one forced rollback at raw step force_at, force_back steps back, with the random stream restored).
     std::string guards = "off", lead_limit = "8", keep_dir, session; std::vector<std::string> guards_off = {"gap"};
     bool voice_floor = true; long force_at = -1; int force_back = 40;
+    // heal (with guards live): when the watcher gives up, the take continues from its deepest retry point under a new watcher
+    // (examples/serve.py's heal, in place). force_heal (with guards replay): the forced rollback heals too, stream kept (a test).
+    bool heal = false, force_heal = false;
     std::string test_break;   // tests only: leave one piece of state out of a restore ("negseg", "conv", "rng"), to show the replay test can fail
 };
-struct Result { int steps = 0, frames = 0, tail_held = 0, prompt_tokens = 0, voice_misses = 0, rollbacks = 0; bool finished = false; double audio_s = 0, loop_s = 0, prefill_s = 0, voices_s = 0, total_s = 0; std::string guard; };
+struct Result { int steps = 0, frames = 0, tail_held = 0, prompt_tokens = 0, voice_misses = 0, rollbacks = 0; bool finished = false, healed = false; double join_s = 0; double audio_s = 0, loop_s = 0, prefill_s = 0, voices_s = 0, total_s = 0; std::string guard; };
 
 struct Args {
     bool serve = false, quiet = false; std::string model, tokenizer, script_file, text, voices_dir, out_dir, in_dir, host = "127.0.0.1"; int port = 8000; Job job;
@@ -211,7 +215,7 @@ void usage() {
                     "              [--seed N] [--cfg 1.3] [--steps 7] [--temperature 0.8] [--top-p 0.95] [--greedy] [--max-times 4]\n"
                     "              [--no-tail-hold] [--dump DIR] [--quiet] [--force-tokens FILE --force-latents FILE]\n"
                     "              [--guards off|live|dry|replay] [--guards-off a,b] [--fixed-floor] [--lead-limit strict|off|DB]\n"
-                    "              [--keep-dir DIR] [--session PREFIX] [--force-at STEP --force-back STEPS]\n"
+                    "              [--heal] [--keep-dir DIR] [--session PREFIX] [--force-at STEP --force-back STEPS [--force-heal]]\n"
                     "       turboc serve --model DIR --tokenizer DIR --voices-dir DIR --out-dir DIR [--in-dir DIR] [--host 127.0.0.1] [--port 8000]\n");
 }
 
@@ -231,7 +235,7 @@ Args parse(int argc, char** argv) {
         else if (k == "--guards-off") { j.guards_off.clear(); std::stringstream ss(val()); std::string g; while (std::getline(ss, g, ',')) if (!g.empty()) j.guards_off.push_back(g); }
         else if (k == "--keep-dir") j.keep_dir = val(); else if (k == "--session") j.session = val();
         else if (k == "--force-at") j.force_at = std::stol(val()); else if (k == "--force-back") j.force_back = std::stoi(val());
-        else if (k == "--test-break") j.test_break = val();
+        else if (k == "--test-break") j.test_break = val(); else if (k == "--heal") j.heal = true; else if (k == "--force-heal") j.force_heal = true;
         else if (k == "--voices-dir") a.voices_dir = val(); else if (k == "--out-dir") a.out_dir = val(); else if (k == "--in-dir") a.in_dir = val();
         else if (k == "--host") a.host = val(); else if (k == "--port") a.port = std::stoi(val());
         else throw std::runtime_error("turboc: unknown argument " + k);
@@ -251,6 +255,8 @@ void check_job(const Job& j) {
         bool okg = false; for (const char* k : known) okg = okg || g == k;
         if (!okg) throw std::runtime_error("turboc: no such guard: " + g);
     }
+    if (j.heal && j.guards != "live") throw std::runtime_error("turboc: --heal goes with --guards live");
+    if (j.force_heal && j.guards != "replay") throw std::runtime_error("turboc: --force-heal goes with --guards replay");
     if (j.guards == "replay" && (j.force_at < 1 || j.force_back < 1)) throw std::runtime_error("turboc: replay needs --force-at STEP (1 or more) and --force-back STEPS");
     if (j.steps < 1 || j.steps > 100 || !(j.temperature > 0.f) || j.temperature > 5.f || !(j.top_p > 0.0) || j.top_p > 1.0 || !(j.max_times > 0.f) || !(j.cfg > 0.f) || j.cfg > 20.f)
         throw std::runtime_error("turboc: a setting is out of range (steps 1-100, temperature (0, 5], top_p (0, 1], cfg (0, 20], max-times > 0)");
@@ -503,10 +509,11 @@ struct Engine {
         begin_take();
 
         // ---- the guards (TurboC-2): a watcher over the audio as it is decoded (vv_guard.hpp), with examples/serve.py's settings
-        std::unique_ptr<vvg::Watch> watch;
+        std::unique_ptr<vvg::Watch> watch, first_watch;   // first_watch: after a heal, the watcher that gave the take up (its report is kept)
+        double join_s = 0, t_heal = 0;
         if (a.guards != "off") {
             watch.reset(new vvg::Watch()); vvg::Watch& w = *watch; w.init(); w.mode = a.guards; w.seed = a.seed; w.SAVE_EVERY = 2; w.BACK = 0.5;
-            w.force_at = a.force_at; w.force_back = a.force_back;
+            w.force_at = a.force_at; w.force_back = a.force_back; w.heal = a.heal; w.split = a.force_heal;
             for (auto& g : a.guards_off) w.guards.erase(g);
             std::vector<std::string> nm; std::vector<vvg::ClipFloor> cf; std::vector<vvg::ClipLead> cl;
             for (auto& v : vm) { nm.push_back(v.name); cf.push_back(v.gfloor); cl.push_back(v.glead); }
@@ -541,7 +548,7 @@ struct Engine {
         for (long step = 0; step < raw_cap; ++step) {
             if (watch) {
                 const vvg::Cmd c = watch->tick(step);
-                if (sf.f) fprintf(sf.f, "T %ld %d %ld %d %llu\n", step, (int)c.kind, c.kind == vvg::Cmd::RESTORE ? c.snap.step : -1L, c.keep_rng ? 1 : 0, c.kind == vvg::Cmd::RESTORE && !c.keep_rng ? watch->fresh_seed() : 0ULL);
+                if (sf.f) fprintf(sf.f, "T %ld %d %ld %d %llu\n", step, c.heal ? 4 : (int)c.kind, c.kind == vvg::Cmd::RESTORE ? c.snap.step : -1L, c.keep_rng ? 1 : 0, c.kind == vvg::Cmd::RESTORE && !c.keep_rng ? watch->fresh_seed() : 0ULL);
                 if (c.kind == vvg::Cmd::SAVE) {
                     SnapData d; d.pre = first; d.ntok = tokens.size(); d.npcm = pcm.size();
                     if (first) { d.rs = take_seed; d.ro = 0; }   // the start snapshot: the stream as it was before the voice noise
@@ -554,8 +561,9 @@ struct Engine {
                     }
                     const int id = snap_next++; snapd[id] = std::move(d); watch->push(step, id); prune();
                 } else if (c.kind == vvg::Cmd::RESTORE) {
-                    const SnapData& d = snapd.at(c.snap.id);
-                    if (c.keep_rng) { if (a.test_break != "rng") { rng.seed = d.rs; rng.offset = d.ro; } } else { rng.seed = watch->fresh_seed(); rng.offset = 0; }
+                    const SnapData& d = snapd.at(c.snap.id); const bool pre = d.pre;
+                    if (c.keep_rng) { if (a.test_break != "rng") { rng.seed = d.rs; rng.offset = d.ro; } }
+                    else { rng.seed = (c.heal && pre) ? a.seed + 101ULL : watch->fresh_seed(); rng.offset = 0; }   // a heal from the start: the heal's own stream
                     tokens.resize(d.ntok); pcm.resize(d.npcm);
                     if (d.pre) {   // from the start: fresh voice noise, the prompt read again
                         take_seed = rng.seed; negsegs.clear(); held = held_n = n_held = n_frames = 0; last_chunk.clear();
@@ -577,6 +585,18 @@ struct Engine {
                         if (pcm.size() >= (size_t)HOP) last_chunk.assign(pcm.end() - HOP, pcm.end()); else last_chunk.clear();
                     }
                     redone = watch->redone; prune();
+                    if (c.heal) {
+                        // Heal, in place: the state is the heal point's and the stream is fresh (the first watcher's own draw; or seed + 101
+                        // for a take started over). From here the take goes on under a new watcher that adopts the kept audio, and the
+                        // steps are numbered as the reference's heal call numbers them: 1 for the step that runs now (0 for a fresh take).
+                        // Every snapshot belongs to the first watcher and is dropped. The tail-hold counters stay (D-H6).
+                        if (first_watch) throw EngineError("turboc: a heal's watcher asked for a heal");
+                        first_watch = std::move(watch); watch.reset(new vvg::Watch()); vvg::heal_adopt(*watch, *first_watch, c.snap); watch->init();
+                        join_s = c.snap.nbuf / 24000.0; t_heal = now(); snapd.clear(); negsegs.clear(); redone = watch->redone;
+                        if (sf.f) fprintf(sf.f, "J %ld %ld %llu\n%s\n", c.snap.nbuf, c.snap.step - c.snap.redone, c.keep_rng ? 0ULL : rng.seed, watch->session_header().c_str());   // rng.seed: the stream this engine set
+                        if (pre) { step = -1; continue; }   // a fresh take: its own step 0 (and start snapshot) next
+                        step = 1;
+                    }
                 } else if (c.kind == vvg::Cmd::STOP) { stopped = true; break; }
                 if (step - redone >= max_steps) break;
             }
@@ -656,13 +676,20 @@ struct Engine {
         const double t_loop = now();
         res.steps = (int)tokens.size(); res.frames = n_frames; res.tail_held = n_held; res.finished = finished || forced || stopped;
         res.voices_s = t_voices - t_start; res.prefill_s = t_prefill - t_setup; res.loop_s = t_loop - t_prefill;
-        if (watch) { res.guard = watch->report_json(); res.rollbacks = watch->rollbacks; if (sf.f) fprintf(sf.f, "R %s\n", res.guard.c_str()); }
+        int issues_left = 0;
+        if (watch) {
+            res.guard = first_watch ? vvg::merged_report(*first_watch, *watch, join_s, t_loop - t_heal) : watch->report_json();
+            res.rollbacks = watch->rollbacks + (first_watch ? first_watch->rollbacks : 0); res.healed = (bool)first_watch; res.join_s = join_s;
+            issues_left = (int)watch->issues.size(); if (first_watch) for (auto& i : first_watch->issues) if (i.t0 < join_s) ++issues_left;
+            if (sf.f) fprintf(sf.f, "R %s\n", res.guard.c_str());
+        }
         if (pcm.empty()) throw NoAudio("no audio: the model produced no speech for this job; nothing was written");
         vv::write_wav16(a.out, pcm.data(), pcm.size(), 24000);
         if (!a.dump.empty()) { FILE* f = fopen((a.dump + "/audio.f32").c_str(), "wb"); if (f) { fwrite(pcm.data(), 4, pcm.size(), f); fclose(f); } }
         res.audio_s = pcm.size() / 24000.0; res.total_s = now() - t_start; ++renders;
         say("turboc: %d steps, %d frames, %.2f s of audio%s%s\n", res.steps, n_frames, res.audio_s, res.finished ? "" : " (STEP CAP reached: the take may be cut short)", n_held ? " (tail hold used)" : "");
-        if (watch) say("turboc: guards %s: %d rollbacks, %ld steps redone, %d issues left%s\n", a.guards.c_str(), watch->rollbacks, redone, (int)watch->issues.size(), stopped ? " (STOPPED by the speech guard)" : "");
+        if (watch) say("turboc: guards %s: %d rollbacks, %d issues left%s%s\n", a.guards.c_str(), res.rollbacks, issues_left, stopped ? " (STOPPED by the speech guard)" : "",
+                       first_watch ? vvg::fs(" (HEALED from %.2f s)", join_s).c_str() : "");
         say("turboc: voices %.2f s (%d encoded), setup %.2f s, prefill %.2f s, loop %.2f s (%.1f ms per step, %.3f s per second of audio); render %.2f s\n",
             res.voices_s, res.voice_misses, t_setup - t_voices, res.prefill_s, res.loop_s, 1000.0 * res.loop_s / std::max(res.steps, 1), res.loop_s / res.audio_s, res.total_s);
         return res;
@@ -776,10 +803,9 @@ int serve(Engine& eng, const Args& a) {
                 if (j.kind != vvt::Json::Obj) throw std::runtime_error("the body must be a JSON object");
                 auto num = [&](const char* k, double lo, double hi, double def) { const vvt::Json* v = j.get(k); if (!v || v->kind == vvt::Json::Null) return def; if (v->kind != vvt::Json::Num || !(v->num >= lo) || !(v->num <= hi)) throw std::runtime_error(std::string("\"") + k + "\" is not a number in range"); return v->num; };
                 auto truthy = [&](const char* k) { const vvt::Json* v = j.get(k); return v && ((v->kind == vvt::Json::Bool && v->b) || v->kind == vvt::Json::Arr || v->kind == vvt::Json::Obj || v->kind == vvt::Json::Str); };
-                if (truthy("heal")) throw std::runtime_error("\"heal\" is not in this build: send \"heal\": false (or leave it out)");
                 if (truthy("ast")) throw std::runtime_error("the AST music guard is not in this build: send \"ast\": false (or leave it out)");
                 if (truthy("names")) throw std::runtime_error("\"names\" is not supported: write the script as 'Speaker N: text' lines");
-                Job job; job.guards = a.job.guards; job.guards_off = a.job.guards_off; job.voice_floor = a.job.voice_floor; job.lead_limit = a.job.lead_limit;
+                Job job; job.guards = a.job.guards; job.guards_off = a.job.guards_off; job.voice_floor = a.job.voice_floor; job.lead_limit = a.job.lead_limit; job.heal = a.job.heal;
                 {   // the guards, with examples/serve.py's field names
                     const vvt::Json *ac = j.get("autocorrect"), *go = j.get("guards_off"), *vf = j.get("voice_floor"), *ll = j.get("lead_limit"), *vl = j.get("voice_lead");
                     if (ac && ac->kind == vvt::Json::Bool) job.guards = ac->b ? "live" : "off"; else if (ac && ac->kind != vvt::Json::Null) throw std::runtime_error("\"autocorrect\" must be true or false");
@@ -791,6 +817,9 @@ int serve(Engine& eng, const Args& a) {
                     if (vl && vl->kind == vvt::Json::Bool) job.lead_limit = vl->b ? "8" : "strict";
                     if (ll && ll->kind == vvt::Json::Str) job.lead_limit = ll->str; else if (ll && ll->kind == vvt::Json::Num) { char nb[64]; snprintf(nb, sizeof nb, "%.17g", ll->num); job.lead_limit = nb; }
                     else if (ll && ll->kind != vvt::Json::Null) throw std::runtime_error("\"lead_limit\" must be \"strict\", \"off\" or a margin in dB");
+                    const vvt::Json* hl = j.get("heal");   // serve.py: heal = autocorrect and the job's "heal" (else the server's setting)
+                    if (hl && hl->kind == vvt::Json::Bool) job.heal = hl->b; else if (hl && hl->kind != vvt::Json::Null) throw std::runtime_error("\"heal\" must be true or false");
+                    job.heal = job.heal && job.guards == "live";
                 }
                 const vvt::Json *t = j.get("text"), *sc = j.get("script"), *sp = j.get("speakers"), *out = j.get("out"), *ds = j.get("do_sample");
                 if ((t != nullptr) == (sc != nullptr)) throw std::runtime_error("send exactly one of \"text\" and \"script\"");
@@ -810,8 +839,8 @@ int serve(Engine& eng, const Args& a) {
                 std::string body;
                 try {
                     const Result r = eng.render(job); char nb[512];
-                    snprintf(nb, sizeof nb, ", \"audio_s\": %.1f, \"render_s\": %.2f, \"seed\": %llu, \"capped\": %s, \"tail\": %d, \"steps\": %d, \"frames\": %d, \"prompt_tokens\": %d, \"voices_encoded\": %d, \"rollbacks\": %d, \"engine\": \"turboc\", \"guard\": ",
-                             r.audio_s, r.total_s, job.seed, r.finished ? "false" : "true", r.tail_held, r.steps, r.frames, r.prompt_tokens, r.voice_misses, r.rollbacks);
+                    snprintf(nb, sizeof nb, ", \"audio_s\": %.1f, \"render_s\": %.2f, \"seed\": %llu, \"capped\": %s, \"tail\": %d, \"steps\": %d, \"frames\": %d, \"prompt_tokens\": %d, \"voices_encoded\": %d, \"rollbacks\": %d, \"healed\": %s, \"engine\": \"turboc\", \"guard\": ",
+                             r.audio_s, r.total_s, job.seed, r.finished ? "false" : "true", r.tail_held, r.steps, r.frames, r.prompt_tokens, r.voice_misses, r.rollbacks, r.healed ? "true" : "false");
                     body = "{\"out\": " + jstr(out->str) + nb + (r.guard.empty() ? std::string("null") : r.guard) + "}";
                 } catch (const NoAudio& e) {   // as serve.py: no file for this job, and an older file at that path must not be read as this take
                     remove(job.out.c_str());
@@ -838,9 +867,9 @@ int main(int argc, char** argv) {
         if (a.serve) return serve(eng, a);
         const Result r = eng.render(a.job);
         if (!a.quiet) fprintf(stderr, "turboc: model load %.2f s; whole run %.2f s\n", eng.load_s, now() - t0);
-        printf("{\"out\": \"%s\", \"steps\": %d, \"frames\": %d, \"audio_s\": %.3f, \"finished\": %s, \"tail_held\": %d, \"prompt_tokens\": %d, \"loop_s\": %.3f, \"ms_per_step\": %.2f, \"prefill_s\": %.3f, \"voices_s\": %.3f, \"load_s\": %.3f, \"total_s\": %.3f, \"rollbacks\": %d, \"guard\": %s}\n",
+        printf("{\"out\": \"%s\", \"steps\": %d, \"frames\": %d, \"audio_s\": %.3f, \"finished\": %s, \"tail_held\": %d, \"prompt_tokens\": %d, \"loop_s\": %.3f, \"ms_per_step\": %.2f, \"prefill_s\": %.3f, \"voices_s\": %.3f, \"load_s\": %.3f, \"total_s\": %.3f, \"rollbacks\": %d, \"healed\": %s, \"guard\": %s}\n",
                a.job.out.c_str(), r.steps, r.frames, r.audio_s, r.finished ? "true" : "false", r.tail_held, r.prompt_tokens, r.loop_s, 1000.0 * r.loop_s / std::max(r.steps, 1), r.prefill_s, r.voices_s, eng.load_s, now() - t0,
-               r.rollbacks, r.guard.empty() ? "null" : r.guard.c_str());
+               r.rollbacks, r.healed ? "true" : "false", r.guard.empty() ? "null" : r.guard.c_str());
         return r.finished ? 0 : 3;
     } catch (const std::exception& e) {
         fprintf(stderr, "%s\n", e.what());

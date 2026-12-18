@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
             }
             printf("{\"floor\": %s, \"lead\": %s}\n", vvg::floor_limits(vs, on, margin).json().c_str(), vvg::lead_limits(vs, lead).json().c_str());
         } else if (cmd == "live") {
-            // guard_cli live BAD.wav GOOD.wav --session PREFIX [--cure-after N] [--seed S] [--floor L1,L2] [--lead strict|off|DB-limit] [--guards a,b] [--mode live|dry]
+            // guard_cli live BAD.wav GOOD.wav --session PREFIX [--cure-after N] [--seed S] [--floor L1,L2] [--lead strict|off|DB-limit] [--guards a,b] [--mode live|dry] [--heal]
             vvg::Watch w; w.mode = "live"; w.SAVE_EVERY = 2; w.BACK = 0.5; std::vector<std::string> files; std::string session; int cure = 1 << 30;
             for (int i = 2; i < argc; ++i) {
                 const std::string a = argv[i];
@@ -59,14 +59,15 @@ int main(int argc, char** argv) {
                 else if (a == "--cure-after" && i + 1 < argc) cure = atoi(argv[++i]);
                 else if (a == "--seed" && i + 1 < argc) w.seed = strtoull(argv[++i], nullptr, 10);
                 else if (a == "--mode" && i + 1 < argc) w.mode = argv[++i];
+                else if (a == "--heal") w.heal = true;
                 else files.push_back(a);
             }
             if (files.size() != 2 || session.empty()) throw std::runtime_error("guard_cli live BAD.wav GOOD.wav --session PREFIX ...");
             const std::vector<float> bad = load24k(files[0]); std::vector<float> good = load24k(files[1]); good.resize(bad.size(), 0.f);
             FILE* t = fopen((session + ".txt").c_str(), "w"); FILE* f = fopen((session + ".f32").c_str(), "wb");
             if (!t || !f) throw std::runtime_error("guard_cli: cannot write " + session);
-            vvg::simulate(w, bad, good, cure, t, f); fclose(t); fclose(f);
-            printf("%s\n", w.report_json().c_str());
+            const std::string rep = vvg::simulate(w, bad, good, cure, t, f); fclose(t); fclose(f);
+            printf("%s\n", rep.c_str());
         } else throw std::runtime_error("guard_cli: unknown command " + cmd);
         return 0;
     } catch (const std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
