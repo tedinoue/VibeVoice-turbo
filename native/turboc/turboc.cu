@@ -440,8 +440,17 @@ struct Engine {
         i_start = (int)(std::find(valid.begin(), valid.end(), tk.speech_start) - valid.begin());
         emb = &W.ck.get(LMp + "embed_tokens.weight");
         if (emb->dtype != "BF16" || emb->shape.size() != 2 || emb->shape[1] != H) throw EngineError("turboc: unexpected embedding table");
+        const vvt::Tensor* head = W.ck.has("lm_head.weight") ? &W.ck.get("lm_head.weight") : emb;
+        if (head->dtype != "BF16" || head->shape.size() != 2 || head->shape[1] != H) throw EngineError("turboc: unexpected lm_head table");
         Wv = dalloc<bf16>((size_t)NV * H, "valid rows");
-        { std::vector<uint8_t> h((size_t)NV * H * 2); for (int i = 0; i < NV; ++i) memcpy(&h[(size_t)i * H * 2], emb_row(valid[i]), (size_t)H * 2); cu(cudaMemcpy(Wv, h.data(), h.size(), cudaMemcpyHostToDevice), "valid rows"); }
+        {
+            std::vector<uint8_t> h((size_t)NV * H * 2);
+            for (int i = 0; i < NV; ++i) {
+                if (valid[i] < 0 || valid[i] >= head->shape[0]) throw EngineError("turboc: valid token id out of range for lm_head");
+                memcpy(&h[(size_t)i * H * 2], head->data + (size_t)valid[i] * H * 2, (size_t)H * 2);
+            }
+            cu(cudaMemcpy(Wv, h.data(), h.size(), cudaMemcpyHostToDevice), "valid rows");
+        }
         // diffusion head
         const std::string HP = M + "prediction_head.";
         ok(vvn_diff_create(H, (int)W.shape(HP + "layers.0.ffn.gate_proj.weight")[0], VAE, head_layers, head_eps, 1), "vvn_diff_create");
