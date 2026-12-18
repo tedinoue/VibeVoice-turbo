@@ -223,23 +223,40 @@ void usage() {
 Args parse(int argc, char** argv) {
     Args a; Job& j = a.job; int i = 1;
     if (argc > 1 && std::string(argv[1]) == "serve") { a.serve = true; i = 2; }
+    auto bad_num = [](const std::string& k, const std::string& v) { throw std::runtime_error("turboc: invalid number for " + k + ": " + v); };
+    auto p_u64 = [&](const std::string& k, const std::string& v) -> unsigned long long {
+        if (v.empty() || v[0] == '-' || v[0] == '+') bad_num(k, v);
+        try { size_t p = 0; auto r = std::stoull(v, &p); if (p != v.size()) bad_num(k, v); return r; } catch (...) { bad_num(k, v); return 0; }
+    };
+    auto p_i32 = [&](const std::string& k, const std::string& v) -> int {
+        try { size_t p = 0; auto r = std::stoi(v, &p); if (p != v.size()) bad_num(k, v); return r; } catch (...) { bad_num(k, v); return 0; }
+    };
+    auto p_l64 = [&](const std::string& k, const std::string& v) -> long {
+        try { size_t p = 0; auto r = std::stol(v, &p); if (p != v.size()) bad_num(k, v); return r; } catch (...) { bad_num(k, v); return 0; }
+    };
+    auto p_f32 = [&](const std::string& k, const std::string& v) -> float {
+        try { size_t p = 0; auto r = std::stof(v, &p); if (p != v.size() || !std::isfinite(r)) bad_num(k, v); return r; } catch (...) { bad_num(k, v); return 0.f; }
+    };
+    auto p_f64 = [&](const std::string& k, const std::string& v) -> double {
+        try { size_t p = 0; auto r = std::stod(v, &p); if (p != v.size() || !std::isfinite(r)) bad_num(k, v); return r; } catch (...) { bad_num(k, v); return 0.0; }
+    };
     for (; i < argc; ++i) {
         const std::string k = argv[i];
         auto val = [&]() -> std::string { if (i + 1 >= argc) throw std::runtime_error("turboc: " + k + " needs a value"); return argv[++i]; };
         if (k == "--model") a.model = val(); else if (k == "--tokenizer") a.tokenizer = val(); else if (k == "--script") a.script_file = val();
         else if (k == "--text") a.text = val(); else if (k == "--voice") j.voices.push_back(val()); else if (k == "--out") j.out = val();
-        else if (k == "--seed") j.seed = std::stoull(val()); else if (k == "--cfg") j.cfg = std::stof(val()); else if (k == "--steps") j.steps = std::stoi(val());
-        else if (k == "--temperature") j.temperature = std::stof(val()); else if (k == "--top-p") j.top_p = std::stod(val()); else if (k == "--max-times") j.max_times = std::stof(val());
+        else if (k == "--seed") j.seed = p_u64(k, val()); else if (k == "--cfg") j.cfg = p_f32(k, val()); else if (k == "--steps") j.steps = p_i32(k, val());
+        else if (k == "--temperature") j.temperature = p_f32(k, val()); else if (k == "--top-p") j.top_p = p_f64(k, val()); else if (k == "--max-times") j.max_times = p_f32(k, val());
         else if (k == "--greedy") j.greedy = true; else if (k == "--no-tail-hold") j.tail_hold = false; else if (k == "--dump") j.dump = val(); else if (k == "--quiet") a.quiet = true;
         else if (k == "--force-tokens") j.force_tokens = val(); else if (k == "--force-latents") j.force_latents = val();
         else if (k == "--guards") j.guards = val(); else if (k == "--fixed-floor") j.voice_floor = false; else if (k == "--lead-limit") j.lead_limit = val();
         else if (k == "--guards-off") { j.guards_off.clear(); std::stringstream ss(val()); std::string g; while (std::getline(ss, g, ',')) if (!g.empty()) j.guards_off.push_back(g); }
         else if (k == "--keep-dir") j.keep_dir = val(); else if (k == "--session") j.session = val();
-        else if (k == "--force-at") j.force_at = std::stol(val()); else if (k == "--force-back") j.force_back = std::stoi(val());
+        else if (k == "--force-at") j.force_at = p_l64(k, val()); else if (k == "--force-back") j.force_back = p_i32(k, val());
         else if (k == "--test-break") j.test_break = val(); else if (k == "--heal") j.heal = true; else if (k == "--force-heal") j.force_heal = true;
         else if (k == "--ast-dir") a.ast_dir = val(); else if (k == "--ast") j.ast = true;
         else if (k == "--voices-dir") a.voices_dir = val(); else if (k == "--out-dir") a.out_dir = val(); else if (k == "--in-dir") a.in_dir = val();
-        else if (k == "--host") a.host = val(); else if (k == "--port") a.port = std::stoi(val());
+        else if (k == "--host") a.host = val(); else if (k == "--port") a.port = p_i32(k, val());
         else throw std::runtime_error("turboc: unknown argument " + k);
     }
     if (a.model.empty() || a.tokenizer.empty()) throw std::runtime_error("turboc: --model and --tokenizer are required");
@@ -262,6 +279,85 @@ void check_job(const Job& j) {
     if (j.guards == "replay" && (j.force_at < 1 || j.force_back < 1)) throw std::runtime_error("turboc: replay needs --force-at STEP (1 or more) and --force-back STEPS");
     if (j.steps < 1 || j.steps > 100 || !(j.temperature > 0.f) || j.temperature > 5.f || !(j.top_p > 0.0) || j.top_p > 1.0 || !(j.max_times > 0.f) || !(j.cfg > 0.f) || j.cfg > 20.f)
         throw std::runtime_error("turboc: a setting is out of range (steps 1-100, temperature (0, 5], top_p (0, 1], cfg (0, 20], max-times > 0)");
+}
+
+// Script preparation matching examples/serve.py parse() (chunk T8):
+// - refuses a leading UTF-8 BOM
+// - skips blank lines, # comments, and [stage direction] lines
+// - joins unlabeled continuation lines to the previous turn; refuses text before any speaker label
+// - validates every speaker id is in [1, voices.size()] and renumbers speakers in sorted order to 1..k with matching voices.
+struct PreparedScript { std::string text; std::vector<std::string> voices; };
+PreparedScript prepare_script(const std::string& raw, const std::vector<std::string>& voices) {
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF)
+        throw std::runtime_error("turboc: the script starts with a UTF-8 BOM; remove it before rendering");
+    auto trim = [](const std::string& s) -> std::string {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+        return s.substr(a, b - a);
+    };
+    auto match_speaker = [](const std::string& line, long long& id, std::string& rest) -> bool {
+        if (line.size() < 8) return false;
+        static const char* W = "speaker";
+        for (int k = 0; k < 7; ++k) if (std::tolower((unsigned char)line[k]) != W[k]) return false;
+        size_t i = 7, s0 = i;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        if (i == s0) return false;
+        size_t d0 = i; long long num = 0;
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9') {
+            if (i - d0 < 18) num = num * 10 + (line[i] - '0');
+            ++i;
+        }
+        if (i == d0) return false;
+        const bool too_long = (i - d0 > 18);
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        if (i >= line.size() || line[i] != ':') return false;
+        if (too_long) throw std::runtime_error("turboc: a speaker number in the script is too large");
+        id = num;
+        rest = line.substr(i + 1);
+        size_t a = 0, b = rest.size();
+        while (a < b && (rest[a] == ' ' || rest[a] == '\t')) ++a;
+        while (b > a && (rest[b - 1] == ' ' || rest[b - 1] == '\t')) --b;
+        rest = rest.substr(a, b - a);
+        return true;
+    };
+    std::vector<std::pair<long long, std::string>> turns;
+    size_t pos = 0; int line_no = 0;
+    while (pos <= raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        std::string chunk = (nl == std::string::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
+        ++line_no;
+        const std::string line = trim(chunk);
+        if (!line.empty() && line[0] != '#' && !(line.size() >= 2 && line.front() == '[' && line.back() == ']' && line.find(']', 1) == line.size() - 1)) {
+            long long id = 0; std::string rest;
+            if (match_speaker(line, id, rest)) turns.push_back({id, rest});
+            else if (!turns.empty()) {
+                if (!turns.back().second.empty()) turns.back().second += " ";
+                turns.back().second += line;
+            } else throw std::runtime_error("turboc: text before any speaker label (line " + std::to_string(line_no) + ")");
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    if (turns.empty()) throw std::runtime_error("turboc: no 'Speaker N: text' lines in the script");
+    std::vector<long long> order;
+    for (auto& t : turns) if (std::find(order.begin(), order.end(), t.first) == order.end()) order.push_back(t.first);
+    std::sort(order.begin(), order.end());
+    PreparedScript out;
+    if (!voices.empty()) {
+        for (long long id : order) {
+            if (id < 1 || id > (long long)voices.size())
+                throw std::runtime_error("turboc: speaker " + std::to_string(id) + " has no voice (" + std::to_string(voices.size()) + " voice clip(s) given)");
+            out.voices.push_back(voices[(size_t)(id - 1)]);
+        }
+    }
+    std::map<long long, int> renum;
+    for (size_t k = 0; k < order.size(); ++k) renum[order[k]] = (int)k + 1;
+    for (size_t k = 0; k < turns.size(); ++k) {
+        if (k) out.text += "\n";
+        out.text += "Speaker " + std::to_string(renum[turns[k].first]) + ": " + turns[k].second;
+    }
+    return out;
 }
 
 double jnum(const vvt::Json* o, const char* k, const char* where) {
@@ -430,20 +526,17 @@ struct Engine {
         const double t_start = now(); Result res; check_job(a);
         if (!a.dump.empty()) mkdir(a.dump.c_str(), 0755);
         // ---- text first: it needs no GPU, and a refused script should fail before anything else is done
+        if (a.voices.size() > 16) throw std::runtime_error("turboc: too many voice clips");
+        const PreparedScript ps = prepare_script(a.script, a.voices);
         {
-            vvt::Prompt probe = vvt::build_prompt(tk, a.script, std::vector<int>(a.voices.size(), 1));
-            if ((int)a.voices.size() < probe.n_speakers) throw std::runtime_error("turboc: the script has " + std::to_string(probe.n_speakers) + " speakers but " + std::to_string(a.voices.size()) + " voice clips were given");
-            if (a.voices.size() > 16) throw std::runtime_error("turboc: too many voice clips");
+            vvt::Prompt probe = vvt::build_prompt(tk, ps.text, std::vector<int>(ps.voices.size(), 1));
+            if ((int)ps.voices.size() < probe.n_speakers) throw std::runtime_error("turboc: the script has " + std::to_string(probe.n_speakers) + " speakers but " + std::to_string(ps.voices.size()) + " voice clips were given");
         }
         // ---- voices: each clip alone at its own length through the acoustic encoder (once per file). Copies: encoding a later
         // voice may empty the engine's table, and a guard's restart reads the means again.
         std::vector<VMean> vm; std::vector<int> frames; int fmax = 0;
-        {
-            vvt::Prompt probe = vvt::build_prompt(tk, a.script, std::vector<int>(a.voices.size(), 1));
-            const int used = std::min<int>((int)a.voices.size(), probe.n_speakers);   // voices beyond the script's speakers are not used, as in the processor
-            for (int v = 0; v < used; ++v) { vm.push_back(voice(a.voices[v], res)); frames.push_back(vm.back().frames); fmax = std::max(fmax, frames.back()); }
-        }
-        vvt::Prompt prompt = vvt::build_prompt(tk, a.script, frames);
+        for (size_t v = 0; v < ps.voices.size(); ++v) { vm.push_back(voice(ps.voices[v], res)); frames.push_back(vm.back().frames); fmax = std::max(fmax, frames.back()); }
+        vvt::Prompt prompt = vvt::build_prompt(tk, ps.text, frames);
         const int nv = (int)frames.size(), L = (int)prompt.ids.size(); res.prompt_tokens = L;
         if (L + 2 >= TAB) throw std::runtime_error("turboc: the prompt is " + std::to_string(L) + " tokens; this build handles up to " + std::to_string(TAB - 2));
         int max_steps = (int)std::min<double>((double)a.max_times * L, 65536.0 - L);
@@ -860,7 +953,10 @@ int serve(Engine& eng, const Args& a) {
                     body = "{\"out\": " + jstr(out->str) + nb + (r.guard.empty() ? std::string("null") : r.guard) + "}";
                 } catch (const NoAudio& e) {   // as serve.py: no file for this job, and an older file at that path must not be read as this take
                     remove(job.out.c_str());
-                    body = "{\"error\": " + jstr(e.what()) + ", \"out\": null, \"audio_s\": 0.0, \"seed\": " + std::to_string(job.seed) + ", \"engine\": \"turboc-1\"}";
+                    body = "{\"error\": " + jstr(e.what()) + ", \"out\": null, \"audio_s\": 0.0, \"seed\": " + std::to_string(job.seed) + ", \"engine\": \"turboc-2\"}";
+                } catch (...) {
+                    remove(job.out.c_str());
+                    throw;
                 }
                 reply(fd, 200, body);
             } else reply(fd, 404, "{\"error\": \"GET /health or POST /render\"}");
@@ -885,7 +981,8 @@ int main(int argc, char** argv) {
         eng.load(a.model, a.tokenizer);
         if (!a.ast_dir.empty()) eng.load_ast(a.ast_dir);
         if (a.serve) return serve(eng, a);
-        const Result r = eng.render(a.job);
+        Result r;
+        try { r = eng.render(a.job); } catch (...) { if (!a.job.out.empty()) remove(a.job.out.c_str()); throw; }
         if (!a.quiet) fprintf(stderr, "turboc: model load %.2f s; whole run %.2f s\n", eng.load_s, now() - t0);
         printf("{\"out\": \"%s\", \"steps\": %d, \"frames\": %d, \"audio_s\": %.3f, \"finished\": %s, \"tail_held\": %d, \"prompt_tokens\": %d, \"loop_s\": %.3f, \"ms_per_step\": %.2f, \"prefill_s\": %.3f, \"voices_s\": %.3f, \"load_s\": %.3f, \"total_s\": %.3f, \"rollbacks\": %d, \"healed\": %s, \"guard\": %s}\n",
                a.job.out.c_str(), r.steps, r.frames, r.audio_s, r.finished ? "true" : "false", r.tail_held, r.prompt_tokens, r.loop_s, 1000.0 * r.loop_s / std::max(r.steps, 1), r.prefill_s, r.voices_s, eng.load_s, now() - t0,
