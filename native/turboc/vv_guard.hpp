@@ -16,6 +16,7 @@
 // Compile without floating-point contraction (-ffp-contract=off): a fused multiply-add changes the frame levels.
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -280,6 +281,9 @@ struct Watch {
     long cliff_from = 1; Hit cliff_pending; int cliff_holds = 0;
     int mus_n = 0, mus_total = 0; OptD mus_anchor; double mus_redone_s = 0.0, mus_onset = 0.0; bool mus_done = false;
     int lead_n = 0; bool lead_left = false, lead_bad = false;
+    // AST music classifier (chunk G5; vv_rollback.Watch._ast): callback scores last AST_WIN_S of audio once per AST_EVERY_S.
+    double AST_THR = 0.15, AST_WIN_S = 2.0, AST_EVERY_S = 1.0;
+    long ast_from = 0; double ast_s = 0.0; std::function<double(const float*, int)> ast_fn;
     // heal: when this watcher gives up, the take is continued from its deepest retry point under a new watcher instead of being
     // accepted (the reference: the row is carried out and finished alone at batch 1). split: the replay test's forced rollback
     // heals too. healed_from: for a heal's watcher, the seconds of audio it adopted (0 = none: a fresh take).
@@ -327,7 +331,7 @@ struct Watch {
         o += "], \"stopped\": " + (has_stopped ? json_str(stopped) : std::string("null"));
         o += fs(", \"music_tries\": %d, \"music_left\": %s, \"lead_tries\": %d, \"lead_left\": %s", mus_total, mus_done ? "true" : "false", lead_n, (lead_left || lead_bad) ? "true" : "false");
         int ff = 0, lf = 0; for (auto& e : events) { if (starts(e.why, "floor")) ++ff; if (starts(e.why, "lead-in")) ++lf; }
-        o += ", \"floor\": " + floor.json(ff) + ", \"lead\": " + lead.json(lf) + extra + "}";
+        o += ", \"floor\": " + floor.json(ff) + ", \"lead\": " + lead.json(lf) + (on("ast") ? fs(", \"ast_s\": %.3f", ast_s) : std::string()) + extra + "}";
         return o;
     }
 
@@ -340,6 +344,7 @@ struct Watch {
         click_from = std::min(click_from, std::max(0L, s.nbuf / (SR / 100) - (CLICK_MAX + CLICK_QUIET + 1)));
         drop_from = std::min(drop_from, std::max(1L, s.nbuf / DROP_H - DROP_BACK - 1));
         cliff_from = std::min(cliff_from, std::max(1L, s.nbuf / CLIFF_H - CLIFF_RUN - 1)); cliff_pending = Hit();
+        ast_from = std::min(ast_from, s.nbuf);
         music_reset(s.nbuf); music_forget(s.t);
         { std::vector<Issue> v; for (auto& i : issues) if (i.t0 < s.t) v.push_back(i); issues.swap(v); }
     }
@@ -353,6 +358,10 @@ struct Watch {
             if (chk) {
                 if (on("music")) {       // music has its own retries: another guard giving up doesn't end them
                     Hit g = music();
+                    if (g.ok && g.onset >= immune_until) { Cmd r = music_act(g.onset, g.rule, now_s()); if (r.kind != Cmd::NONE) return r; }
+                }
+                if (on("ast")) {
+                    Hit g = ast();
                     if (g.ok && g.onset >= immune_until) { Cmd r = music_act(g.onset, g.rule, now_s()); if (r.kind != Cmd::NONE) return r; }
                 }
                 detect(false);
@@ -678,10 +687,24 @@ struct Watch {
         Cmd c; c.kind = Cmd::RESTORE; c.snap = start; c.keep_rng = false; return c;
     }
 
+    // ---- AST music guard (vv_rollback.Watch._ast): last AST_WIN_S once per AST_EVERY_S of new audio
+    Hit ast() {
+        if (!ast_fn) return Hit();
+        const long n = (long)buf.size(), w = (long)(AST_WIN_S * SR), ev = (long)(AST_EVERY_S * SR);
+        if (n < w || n - ast_from < ev) return Hit();
+        ast_from = n;
+        const auto t0 = std::chrono::steady_clock::now();
+        const double s = ast_fn(buf.data() + (n - w), (int)w);
+        ast_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (s < AST_THR) return Hit();
+        const double a = (double)(n - w) / SR;
+        return Hit(a, fs("music (AST %.2f) at %.2fs: AudioSet music classes over %g in %g s", s, a, AST_THR, AST_WIN_S));
+    }
+
     // ---- one check: every guard in the reference's order
     Cmd detect(bool act) {
         Floors r = floors();
-        if (!r.ok && !(on("lowband") || on("music") || on("deadair") || on("lead") || on("speech") || on("click") || on("dropout") || on("endcliff"))) return Cmd();
+        if (!r.ok && !(on("lowband") || on("music") || on("ast") || on("deadair") || on("lead") || on("speech") || on("click") || on("dropout") || on("endcliff"))) return Cmd();
         bool has_onset = false; double onset = 0; std::string rule; double now = now_s();
         if (on("speech")) {   // live: decide() acts on it first; here only dry mode reaches a hit
             Hit g = speech();
@@ -698,11 +721,11 @@ struct Watch {
             if (has_onset && now - WIN < immune_until) has_onset = false;
         }
         std::vector<Hit> hits; if (has_onset) hits.push_back(Hit(onset, rule));
-        static const char* order[] = {"lead", "lowband", "music", "deadair", "click", "dropout", "endcliff"};
+        static const char* order[] = {"lead", "lowband", "music", "ast", "deadair", "click", "dropout", "endcliff"};
         for (const char* name : order) {
             if (!on(name) || (act && !hits.empty())) continue;
             const std::string nm = name;
-            auto run = [&]() -> Hit { return nm == "lead" ? lead_in() : nm == "lowband" ? lowband() : nm == "music" ? music() : nm == "deadair" ? deadair() : nm == "click" ? click() : nm == "dropout" ? dropout() : endcliff(); };
+            auto run = [&]() -> Hit { return nm == "lead" ? lead_in() : nm == "lowband" ? lowband() : nm == "music" ? music() : nm == "ast" ? ast() : nm == "deadair" ? deadair() : nm == "click" ? click() : nm == "dropout" ? dropout() : endcliff(); };
             Hit g = run();
             if (g.ok && (nm == "lead" || g.onset >= immune_until)) hits.push_back(g);
             if ((nm == "click" || nm == "dropout" || nm == "endcliff") && !act)   // report-only modes drain every pending hit
@@ -865,6 +888,7 @@ inline void heal_adopt(Watch& hw, const Watch& first, const Snap& s) {
     hw.mode = first.mode; hw.seed = first.seed + 101ULL; hw.SAVE_EVERY = first.SAVE_EVERY; hw.BACK = first.BACK; hw.guards = first.guards;
     hw.set_limits(first.floor, first.lead); hw.FLOOR1 = first.FLOOR1; hw.FLOOR2 = first.FLOOR2; hw.LEAD_LIMIT = first.LEAD_LIMIT;
     hw.is_heal = true; hw.heal = false; hw.split = false; hw.force_at = -1; hw.healed_from = 0.0;
+    hw.ast_fn = first.ast_fn; hw.AST_THR = first.AST_THR; hw.AST_WIN_S = first.AST_WIN_S; hw.AST_EVERY_S = first.AST_EVERY_S;
     const std::function<void(const std::string&)> lg = first.log; hw.log = [lg](const std::string& m) { lg(" [heal]" + m); };
     if (s.nbuf == 0) { hw.log("  heal from 0.0 s: nothing carried, starting the take fresh with a start snapshot"); return; }
     hw.buf.assign(first.buf.begin(), first.buf.begin() + s.nbuf);
@@ -874,6 +898,7 @@ inline void heal_adopt(Watch& hw, const Watch& first, const Snap& s) {
     hw.click_from = std::max(0L, nbuf / (Watch::SR / 100) - (hw.CLICK_MAX + hw.CLICK_QUIET + 1));
     hw.drop_from = std::max(1L, nbuf / hw.DROP_H - hw.DROP_BACK - 1);
     hw.cliff_from = std::max(1L, nbuf / hw.CLIFF_H - hw.CLIFF_RUN - 1);
+    hw.ast_from = nbuf;
     hw.mus_from = std::max(0L, fdiv(nbuf - hw.MUS_N, hw.MUS_HOP) - (long)(hw.MUS_HOLD * Watch::SR / hw.MUS_HOP));
     if (nbuf >= (long)(hw.SPEECH_S * Watch::SR)) hw.speech_done = true;   // the first watcher passed this opening
 }

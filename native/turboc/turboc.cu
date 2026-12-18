@@ -28,6 +28,7 @@
 #include "vv_safetensors.hpp"
 #include "vv_wav.hpp"
 #include "vv_guard.hpp"
+#include "vv_ast.cuh"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -201,13 +202,13 @@ struct Job {
     bool voice_floor = true; long force_at = -1; int force_back = 40;
     // heal (with guards live): when the watcher gives up, the take continues from its deepest retry point under a new watcher
     // (examples/serve.py's heal, in place). force_heal (with guards replay): the forced rollback heals too, stream kept (a test).
-    bool heal = false, force_heal = false;
+    bool heal = false, force_heal = false, ast = false;
     std::string test_break;   // tests only: leave one piece of state out of a restore ("negseg", "conv", "rng"), to show the replay test can fail
 };
 struct Result { int steps = 0, frames = 0, tail_held = 0, prompt_tokens = 0, voice_misses = 0, rollbacks = 0; bool finished = false, healed = false; double join_s = 0; double audio_s = 0, loop_s = 0, prefill_s = 0, voices_s = 0, total_s = 0; std::string guard; };
 
 struct Args {
-    bool serve = false, quiet = false; std::string model, tokenizer, script_file, text, voices_dir, out_dir, in_dir, host = "127.0.0.1"; int port = 8000; Job job;
+    bool serve = false, quiet = false; std::string model, tokenizer, ast_dir, script_file, text, voices_dir, out_dir, in_dir, host = "127.0.0.1"; int port = 8000; Job job;
 };
 
 void usage() {
@@ -215,8 +216,8 @@ void usage() {
                     "              [--seed N] [--cfg 1.3] [--steps 7] [--temperature 0.8] [--top-p 0.95] [--greedy] [--max-times 4]\n"
                     "              [--no-tail-hold] [--dump DIR] [--quiet] [--force-tokens FILE --force-latents FILE]\n"
                     "              [--guards off|live|dry|replay] [--guards-off a,b] [--fixed-floor] [--lead-limit strict|off|DB]\n"
-                    "              [--heal] [--keep-dir DIR] [--session PREFIX] [--force-at STEP --force-back STEPS [--force-heal]]\n"
-                    "       turboc serve --model DIR --tokenizer DIR --voices-dir DIR --out-dir DIR [--in-dir DIR] [--host 127.0.0.1] [--port 8000]\n");
+                    "              [--heal] [--ast-dir DIR] [--ast] [--keep-dir DIR] [--session PREFIX] [--force-at STEP --force-back STEPS [--force-heal]]\n"
+                    "       turboc serve --model DIR --tokenizer DIR --voices-dir DIR --out-dir DIR [--ast-dir DIR] [--in-dir DIR] [--host 127.0.0.1] [--port 8000]\n");
 }
 
 Args parse(int argc, char** argv) {
@@ -236,6 +237,7 @@ Args parse(int argc, char** argv) {
         else if (k == "--keep-dir") j.keep_dir = val(); else if (k == "--session") j.session = val();
         else if (k == "--force-at") j.force_at = std::stol(val()); else if (k == "--force-back") j.force_back = std::stoi(val());
         else if (k == "--test-break") j.test_break = val(); else if (k == "--heal") j.heal = true; else if (k == "--force-heal") j.force_heal = true;
+        else if (k == "--ast-dir") a.ast_dir = val(); else if (k == "--ast") j.ast = true;
         else if (k == "--voices-dir") a.voices_dir = val(); else if (k == "--out-dir") a.out_dir = val(); else if (k == "--in-dir") a.in_dir = val();
         else if (k == "--host") a.host = val(); else if (k == "--port") a.port = std::stoi(val());
         else throw std::runtime_error("turboc: unknown argument " + k);
@@ -293,6 +295,13 @@ struct Engine {
     Buf<bf16> b_wav, b_part, b_mean, b_feats, b_vemb, b_E; Buf<float> b_z;
     // each voice file's encoder mean, and the guards' statistics of the clip (floor and lead-in levels), by file identity
     struct VMean { std::vector<uint16_t> mean; int frames = 0; std::string name; vvg::ClipFloor gfloor; vvg::ClipLead glead; }; std::map<std::string, VMean> voices_;
+    vva::AstEngine ast_;
+    void load_ast(const std::string& dir) {
+        if (dir.empty() || ast_.ready()) return;
+        const double t0 = now();
+        ast_.load(dir, g_blas);
+        say("turboc: AST loaded in %.2f s\n", now() - t0);
+    }
 
     template <class... A> void say(const char* fmt, A... x) const { if (!quiet) { fprintf(stderr, fmt, x...); fflush(stderr); } }
     const uint8_t* emb_row(int id) const { if (id < 0 || id >= emb->shape[0]) throw EngineError("turboc: token id out of range"); return emb->data + (size_t)id * H * 2; }
@@ -514,6 +523,11 @@ struct Engine {
         if (a.guards != "off") {
             watch.reset(new vvg::Watch()); vvg::Watch& w = *watch; w.init(); w.mode = a.guards; w.seed = a.seed; w.SAVE_EVERY = 2; w.BACK = 0.5;
             w.force_at = a.force_at; w.force_back = a.force_back; w.heal = a.heal; w.split = a.force_heal;
+            if (a.ast) {
+                if (!ast_.ready()) throw std::runtime_error("turboc: --ast requires --ast-dir DIR");
+                w.guards.insert("ast");
+                w.ast_fn = [this](const float* x, int n) { return ast_.score(x, n); };
+            }
             for (auto& g : a.guards_off) w.guards.erase(g);
             std::vector<std::string> nm; std::vector<vvg::ClipFloor> cf; std::vector<vvg::ClipLead> cl;
             for (auto& v : vm) { nm.push_back(v.name); cf.push_back(v.gfloor); cl.push_back(v.glead); }
@@ -796,19 +810,21 @@ int serve(Engine& eng, const Args& a) {
                 if (!(hn == "localhost" || hn == "[::1]" || hn.compare(0, 4, "127.") == 0)) throw Refused("this server answers only under a loopback host name");
             }
             if (q.method == "GET" && q.path == "/health") {
-                reply(fd, 200, std::string("{\"status\": \"ok\", \"engine\": \"turboc-1\", \"renders\": ") + std::to_string(eng.renders) + ", \"voices_in_memory\": " + std::to_string(eng.voices_.size()) + ", \"guards\": false}");
+                reply(fd, 200, std::string("{\"status\": \"ok\", \"engine\": \"turboc-2\", \"renders\": ") + std::to_string(eng.renders) + ", \"voices_in_memory\": " + std::to_string(eng.voices_.size()) + ", \"guards\": " + (a.job.guards != "off" ? "true" : "false") + ", \"ast\": " + (eng.ast_.ready() ? "true" : "false") + "}");
             } else if (q.method == "POST" && q.path == "/render") {
                 if (q.h["content-type"].compare(0, 16, "application/json") != 0) { reply(fd, 415, "{\"error\": \"Content-Type must be application/json\"}"); close(fd); continue; }
                 vvt::JsonParser jp(q.body); const vvt::Json j = jp.document();
                 if (j.kind != vvt::Json::Obj) throw std::runtime_error("the body must be a JSON object");
                 auto num = [&](const char* k, double lo, double hi, double def) { const vvt::Json* v = j.get(k); if (!v || v->kind == vvt::Json::Null) return def; if (v->kind != vvt::Json::Num || !(v->num >= lo) || !(v->num <= hi)) throw std::runtime_error(std::string("\"") + k + "\" is not a number in range"); return v->num; };
                 auto truthy = [&](const char* k) { const vvt::Json* v = j.get(k); return v && ((v->kind == vvt::Json::Bool && v->b) || v->kind == vvt::Json::Arr || v->kind == vvt::Json::Obj || v->kind == vvt::Json::Str); };
-                if (truthy("ast")) throw std::runtime_error("the AST music guard is not in this build: send \"ast\": false (or leave it out)");
                 if (truthy("names")) throw std::runtime_error("\"names\" is not supported: write the script as 'Speaker N: text' lines");
-                Job job; job.guards = a.job.guards; job.guards_off = a.job.guards_off; job.voice_floor = a.job.voice_floor; job.lead_limit = a.job.lead_limit; job.heal = a.job.heal;
+                Job job; job.guards = a.job.guards; job.guards_off = a.job.guards_off; job.voice_floor = a.job.voice_floor; job.lead_limit = a.job.lead_limit; job.heal = a.job.heal; job.ast = a.job.ast || eng.ast_.ready();
                 {   // the guards, with examples/serve.py's field names
-                    const vvt::Json *ac = j.get("autocorrect"), *go = j.get("guards_off"), *vf = j.get("voice_floor"), *ll = j.get("lead_limit"), *vl = j.get("voice_lead");
+                    const vvt::Json *ac = j.get("autocorrect"), *go = j.get("guards_off"), *vf = j.get("voice_floor"), *ll = j.get("lead_limit"), *vl = j.get("voice_lead"), *ja = j.get("ast");
                     if (ac && ac->kind == vvt::Json::Bool) job.guards = ac->b ? "live" : "off"; else if (ac && ac->kind != vvt::Json::Null) throw std::runtime_error("\"autocorrect\" must be true or false");
+                    if (ja && ja->kind == vvt::Json::Bool) job.ast = ja->b; else if (ja && ja->kind != vvt::Json::Null) throw std::runtime_error("\"ast\" must be true or false");
+                    if (job.ast && job.guards != "off" && !eng.ast_.ready()) throw std::runtime_error("AST model not loaded: start turboc serve with --ast-dir DIR, or send \"ast\": false");
+                    job.ast = job.ast && job.guards != "off";
                     if (go && go->kind != vvt::Json::Null) {
                         if (go->kind != vvt::Json::Arr) throw std::runtime_error("\"guards_off\" must be a list of strings");
                         job.guards_off.clear(); for (auto& g : go->arr) { if (g.kind != vvt::Json::Str) throw std::runtime_error("\"guards_off\" must be a list of strings"); job.guards_off.push_back(g.str); }
@@ -861,9 +877,13 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2) { usage(); return 2; }
         const double t0 = now(); Args a = parse(argc, argv);
-        if (!a.serve) { check_job(a.job); a.job.script = a.script_file.empty() ? a.text : vvt::slurp(a.script_file); }
+        if (!a.serve) {
+            if (!a.ast_dir.empty() && a.job.guards != "off") a.job.ast = true;
+            check_job(a.job); a.job.script = a.script_file.empty() ? a.text : vvt::slurp(a.script_file);
+        }
         Engine eng; eng.quiet = a.quiet && !a.serve; eng.resident = a.serve;
         eng.load(a.model, a.tokenizer);
+        if (!a.ast_dir.empty()) eng.load_ast(a.ast_dir);
         if (a.serve) return serve(eng, a);
         const Result r = eng.render(a.job);
         if (!a.quiet) fprintf(stderr, "turboc: model load %.2f s; whole run %.2f s\n", eng.load_s, now() - t0);
